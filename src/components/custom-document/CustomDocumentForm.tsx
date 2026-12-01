@@ -77,7 +77,11 @@ export function CustomDocumentForm({
         companyState: () => company?.properties?.state || company?.state || "",
         companyZip: () => company?.properties?.zip || company?.zip || "",
         companyPhone: () => company?.properties?.phone || company?.phone || "",
-        customerNumber: () => company?.properties?.customer_number || "",
+        customerNumber: () =>
+          company?.properties?.customer_number ||
+          company?.properties?.unique_customer_number ||
+          company?.customerNumber ||
+          "",
 
         shipToCompany: () => company?.properties?.name || company?.name || "",
         shipToAddress: () => company?.properties?.delivery_address || company?.deliveryAddress || "",

@@ -341,13 +341,77 @@ export function ServiceAgreementForm({
       ),
       billToPhone: fillIfEmpty(base.billToPhone, billToContact?.phone || ""),
       billToEmail: fillIfEmpty(base.billToEmail, billToContact?.email || ""),
+      // A saved agreement keeps its own billing period. Otherwise follow the
+      // quote: `base.billingPeriod` always holds the parent's "monthly"
+      // default, so preferring it meant the quote's period never applied.
       billingPeriod:
-        base.billingPeriod || (quoteFormData?.serviceBillingPeriod as "monthly" | "quarterly" | "annual") || "monthly",
+        savedConfig?.billingPeriod ||
+        (quoteFormData?.serviceBillingPeriod as "monthly" | "quarterly" | "annual") ||
+        base.billingPeriod ||
+        "monthly",
       rates: nextRates,
     });
 
     hasInitializedRef.current = true;
   }, [savedConfig, company, labeledContacts, quoteFormData, hardwareLineItems]);
+
+  // Keep the rates table in step with the quote's service section.
+  // The initialisation above runs once, so a rate set on the quote after the
+  // agreement was first opened (or saved) never reached the agreement, and a
+  // hardware line added to the quote later had no row at all. This fills only
+  // values that are blank, or "0" when the quote now has a real figure, so
+  // anything typed on the agreement itself is never overwritten.
+  const quoteRateValues = {
+    includesBW: quoteFormData?.includedBWCopies ?? "",
+    includesColor: quoteFormData?.includedColorCopies ?? "",
+    overagesBW: quoteFormData?.overageBWRate ?? "",
+    overagesColor: quoteFormData?.overageColorRate ?? "",
+    baseRate: quoteFormData?.serviceBaseRate ?? "",
+  };
+  const hardwareIdsKey = hardwareLineItems.map((item) => item.id).join("|");
+  useEffect(() => {
+    if (!hasInitializedRef.current || !quoteFormData) return;
+
+    const isFillable = (current: string | undefined, next: string) => {
+      const cur = (current ?? "").trim();
+      const nxt = (next ?? "").trim();
+      if (!nxt) return false;
+      if (!cur) return true;
+      const curNum = Number(cur);
+      const nxtNum = Number(nxt);
+      return cur !== nxt && !Number.isNaN(curNum) && curNum === 0 && !Number.isNaN(nxtNum) && nxtNum !== 0;
+    };
+
+    const currentRates = formData.rates || {};
+    let changed = false;
+    const nextRates: ServiceAgreementFormData["rates"] = { ...currentRates };
+
+    hardwareLineItems.forEach((item) => {
+      const row = { ...(currentRates[item.id] || { includesBW: "", includesColor: "", overagesBW: "", overagesColor: "", baseRate: "" }) };
+      (Object.keys(quoteRateValues) as Array<keyof typeof quoteRateValues>).forEach((field) => {
+        if (field === "baseRate" && row.baseRateManuallySet) return;
+        if (isFillable(row[field], quoteRateValues[field])) {
+          row[field] = quoteRateValues[field];
+          changed = true;
+        }
+      });
+      if (!currentRates[item.id]) changed = true;
+      nextRates[item.id] = row;
+    });
+
+    if (changed) {
+      onChange({ ...formData, rates: nextRates });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    hardwareIdsKey,
+    formData.rates,
+    quoteRateValues.includesBW,
+    quoteRateValues.includesColor,
+    quoteRateValues.overagesBW,
+    quoteRateValues.overagesColor,
+    quoteRateValues.baseRate,
+  ]);
 
   // Backfill addresses from company if left blank
   useEffect(() => {

@@ -492,7 +492,11 @@ async function fetchCompanyForAnchor(
         zip: companyResponse.properties.zip,
         phone: companyResponse.properties.phone,
         domain: companyResponse.properties.domain,
-        customerNumber: companyResponse.properties.customer_number || '',
+        // eAutomate (via CEO Juice) writes the account number to
+        // `unique_customer_number`; `customer_number` is the legacy field.
+        customerNumber: companyResponse.properties.customer_number
+          || companyResponse.properties.unique_customer_number
+          || '',
         // Printed on the lease. Absent stays absent -- an empty string here
         // renders as a blank field rather than a fabricated account number.
         accountNumber: companyResponse.properties.account_number
@@ -793,7 +797,7 @@ Deno.serve(async (req) => {
     }
 
     // Build dynamic property lists from mappings
-    const companyPropsNeeded = new Set(['name', 'address', 'address2', 'city', 'state', 'zip', 'phone', 'domain', 'customer_number',
+    const companyPropsNeeded = new Set(['name', 'address', 'address2', 'city', 'state', 'zip', 'phone', 'domain', 'customer_number', 'unique_customer_number',
       'street_address__del_', 'street_address_line_2__del_', 'city__del_', 'state__del_', 'postal_code__del_', 'zip__del_', 'zip_code__del_',
       'street_address__ap_', 'street_address_line_2__ap_', 'city__ap_', 'state__ap_', 'zip_code__ap_',
       // Printed on the lease paperwork. `account_number` is the one shown at
