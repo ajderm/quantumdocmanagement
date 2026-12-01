@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.5"
+    PostgrestVersion: "14.1"
   }
   public: {
     Tables: {
@@ -27,6 +27,7 @@ export type Database = {
           pre_cutoff_min_role: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           cutoff_stage: string
@@ -68,6 +69,7 @@ export type Database = {
           id: string
           portal_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           function_name: string
@@ -96,6 +98,7 @@ export type Database = {
           type: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           admin_response?: string | null
           created_at?: string
@@ -135,6 +138,7 @@ export type Database = {
           role: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           dealer_account_id: string
@@ -176,6 +180,7 @@ export type Database = {
           resource_type: string | null
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           action: string
           created_at?: string
@@ -200,7 +205,7 @@ export type Database = {
       }
       commission_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -208,8 +213,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -218,7 +224,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -239,6 +245,7 @@ export type Database = {
           phone: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           commission_percentage?: number
           created_at?: string
@@ -271,7 +278,7 @@ export type Database = {
       }
       custom_document_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           custom_document_id: string
           deal_id: string
@@ -280,8 +287,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           custom_document_id: string
           deal_id: string
@@ -291,7 +299,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           custom_document_id?: string
           deal_id?: string
@@ -320,11 +328,12 @@ export type Database = {
           id: string
           is_active: boolean | null
           name: string
-          schema: Json
+          schema: NonNullable<Json>
           sort_order: number | null
           terms_and_conditions: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code: string
           created_at?: string
@@ -334,7 +343,7 @@ export type Database = {
           id?: string
           is_active?: boolean | null
           name: string
-          schema?: Json
+          schema?: NonNullable<Json>
           sort_order?: number | null
           terms_and_conditions?: string | null
           updated_at?: string
@@ -348,7 +357,7 @@ export type Database = {
           id?: string
           is_active?: boolean | null
           name?: string
-          schema?: Json
+          schema?: NonNullable<Json>
           sort_order?: number | null
           terms_and_conditions?: string | null
           updated_at?: string
@@ -381,6 +390,7 @@ export type Database = {
           website: string | null
           zip_code: string | null
         }
+        ComputedFields: never
         Insert: {
           address_line1?: string | null
           address_line2?: string | null
@@ -432,6 +442,7 @@ export type Database = {
           updated_at: string
           zip: string | null
         }
+        ComputedFields: never
         Insert: {
           city?: string | null
           code: string
@@ -477,16 +488,17 @@ export type Database = {
           equipment_object_id: string | null
           id: string
           setting_key: string
-          setting_value: Json
+          setting_value: NonNullable<Json>
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           dealer_account_id: string
           equipment_object_id?: string | null
           id?: string
           setting_key: string
-          setting_value?: Json
+          setting_value?: NonNullable<Json>
           updated_at?: string
         }
         Update: {
@@ -495,7 +507,7 @@ export type Database = {
           equipment_object_id?: string | null
           id?: string
           setting_key?: string
-          setting_value?: Json
+          setting_value?: NonNullable<Json>
           updated_at?: string
         }
         Relationships: [
@@ -516,6 +528,7 @@ export type Database = {
           updated_at: string
           updated_by: string | null
         }
+        ComputedFields: never
         Insert: {
           dealer_account_id: string
           document_code: string
@@ -551,6 +564,7 @@ export type Database = {
           is_active: boolean | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           custom_fields?: Json | null
@@ -597,6 +611,7 @@ export type Database = {
           terms_and_conditions: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           dealer_account_id: string
@@ -633,6 +648,7 @@ export type Database = {
           name: string
           sort_order: number | null
         }
+        ComputedFields: never
         Insert: {
           code: string
           default_template?: Json | null
@@ -664,6 +680,7 @@ export type Database = {
           status: string
           template_name: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           error_message?: string | null
@@ -696,6 +713,7 @@ export type Database = {
           transactional_email_ttl_minutes: number
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           auth_email_ttl_minutes?: number
           batch_size?: number
@@ -724,6 +742,7 @@ export type Database = {
           token: string
           used_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -742,7 +761,7 @@ export type Database = {
       }
       fmv_lease_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -750,8 +769,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -760,7 +780,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -775,7 +795,7 @@ export type Database = {
           created_at: string
           created_by: string | null
           dealer_account_id: string
-          document_data: Json
+          document_data: NonNullable<Json>
           document_type_id: string
           file_type: string | null
           file_url: string | null
@@ -786,11 +806,12 @@ export type Database = {
           updated_at: string
           version: number | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           created_by?: string | null
           dealer_account_id: string
-          document_data: Json
+          document_data: NonNullable<Json>
           document_type_id: string
           file_type?: string | null
           file_url?: string | null
@@ -805,7 +826,7 @@ export type Database = {
           created_at?: string
           created_by?: string | null
           dealer_account_id?: string
-          document_data?: Json
+          document_data?: NonNullable<Json>
           document_type_id?: string
           file_type?: string | null
           file_url?: string | null
@@ -846,6 +867,7 @@ export type Database = {
           id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           association_label?: string | null
           association_path?: string | null
@@ -890,6 +912,7 @@ export type Database = {
           refresh_token: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           access_token?: string
           created_at?: string
@@ -912,7 +935,7 @@ export type Database = {
       }
       installation_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -921,8 +944,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -932,7 +956,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -945,7 +969,7 @@ export type Database = {
       }
       interterritorial_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -953,8 +977,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -963,7 +988,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -975,7 +1000,7 @@ export type Database = {
       }
       lease_funding_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -984,8 +1009,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -995,7 +1021,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1018,6 +1044,7 @@ export type Database = {
           rate_sheet_id: string
           term_months: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1061,6 +1088,7 @@ export type Database = {
           name: string
           uploaded_by: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           effective_date: string
@@ -1102,6 +1130,7 @@ export type Database = {
           rate_sheet_id: string
           term_months: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1134,7 +1163,7 @@ export type Database = {
       }
       lease_return_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -1142,8 +1171,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -1152,7 +1182,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1174,6 +1204,7 @@ export type Database = {
           name: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           contact_email?: string | null
           contact_name?: string | null
@@ -1216,6 +1247,7 @@ export type Database = {
           portal_id: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           configuration?: Json | null
           created_at?: string | null
@@ -1238,7 +1270,7 @@ export type Database = {
       }
       new_customer_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -1246,8 +1278,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -1256,7 +1289,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1283,6 +1316,7 @@ export type Database = {
           to_value: string | null
           user_agent: string | null
         }
+        ComputedFields: never
         Insert: {
           action: string
           actor_email?: string | null
@@ -1323,6 +1357,7 @@ export type Database = {
           email: string
           note: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -1343,6 +1378,7 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           equipment_object_id?: string | null
@@ -1367,6 +1403,7 @@ export type Database = {
           product_model: string
           rep_cost: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1401,6 +1438,7 @@ export type Database = {
           sort_order: number | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1429,6 +1467,7 @@ export type Database = {
           portal_id: string
           product_type: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           hs_product_id: string
@@ -1456,6 +1495,7 @@ export type Database = {
           title: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           dealer_account_id?: string | null
@@ -1488,7 +1528,7 @@ export type Database = {
       }
       quote_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           current_quote_number: string | null
           current_version_id: string | null
@@ -1498,8 +1538,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at?: string
           current_quote_number?: string | null
           current_version_id?: string | null
@@ -1510,7 +1551,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           current_quote_number?: string | null
           current_version_id?: string | null
@@ -1532,7 +1573,7 @@ export type Database = {
       }
       quote_templates: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           created_by: string | null
           created_by_name: string | null
@@ -1543,8 +1584,9 @@ export type Database = {
           shared: boolean
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           created_by?: string | null
           created_by_name?: string | null
@@ -1556,7 +1598,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           created_by?: string | null
           created_by_name?: string | null
@@ -1571,7 +1613,7 @@ export type Database = {
       }
       quote_versions: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           created_by: string | null
           deal_id: string
@@ -1582,8 +1624,9 @@ export type Database = {
           quote_number: string
           version_number: number
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           created_by?: string | null
           deal_id: string
@@ -1595,7 +1638,7 @@ export type Database = {
           version_number: number
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           created_by?: string | null
           deal_id?: string
@@ -1610,7 +1653,7 @@ export type Database = {
       }
       relocation_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -1618,8 +1661,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -1628,7 +1672,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1640,7 +1684,7 @@ export type Database = {
       }
       removal_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -1648,8 +1692,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -1658,7 +1703,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1678,10 +1723,11 @@ export type Database = {
           is_published: boolean
           name: string
           notes: string | null
-          template: Json
+          template: NonNullable<Json>
           updated_at: string
           version: number
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           created_by?: string | null
@@ -1691,7 +1737,7 @@ export type Database = {
           is_published?: boolean
           name: string
           notes?: string | null
-          template: Json
+          template: NonNullable<Json>
           updated_at?: string
           version?: number
         }
@@ -1704,7 +1750,7 @@ export type Database = {
           is_published?: boolean
           name?: string
           notes?: string | null
-          template?: Json
+          template?: NonNullable<Json>
           updated_at?: string
           version?: number
         }
@@ -1737,6 +1783,7 @@ export type Database = {
           template_version: number | null
           warnings: string[] | null
         }
+        ComputedFields: never
         Insert: {
           byte_size?: number | null
           created_at?: string
@@ -1792,7 +1839,7 @@ export type Database = {
       }
       service_agreement_configurations: {
         Row: {
-          configuration: Json
+          configuration: NonNullable<Json>
           created_at: string
           deal_id: string
           id: string
@@ -1800,8 +1847,9 @@ export type Database = {
           portal_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id: string
           id?: string
@@ -1810,7 +1858,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
-          configuration?: Json
+          configuration?: NonNullable<Json>
           created_at?: string
           deal_id?: string
           id?: string
@@ -1828,6 +1876,7 @@ export type Database = {
           metadata: Json | null
           reason: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -1854,6 +1903,7 @@ export type Database = {
           row_count: number | null
           uploaded_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           dealer_account_id: string
@@ -1880,6 +1930,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           role: Database["public"]["Enums"]["app_role"]
@@ -1901,12 +1952,18 @@ export type Database = {
         Args: { message_id: number; queue_name: string }
         Returns: boolean
       }
-      email_queue_dispatch: { Args: never; Returns: undefined }
+      email_queue_dispatch: {
+        Args: Record<PropertyKey, never>
+        Returns: undefined
+      }
       enqueue_email: {
         Args: { payload: Json; queue_name: string }
         Returns: number
       }
-      get_user_dealer_account_id: { Args: never; Returns: string }
+      get_user_dealer_account_id: {
+        Args: Record<PropertyKey, never>
+        Returns: string
+      }
       has_role: {
         Args: {
           _role: Database["public"]["Enums"]["app_role"]
@@ -1914,7 +1971,7 @@ export type Database = {
         }
         Returns: boolean
       }
-      is_admin: { Args: never; Returns: boolean }
+      is_admin: { Args: Record<PropertyKey, never>; Returns: boolean }
       move_to_dlq: {
         Args: {
           dlq_name: string
