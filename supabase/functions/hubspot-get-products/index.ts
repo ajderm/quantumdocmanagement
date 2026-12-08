@@ -31,48 +31,56 @@ function normalizeProductType(raw: string | null | undefined): string {
 }
 
 // Collect ALL distinct pricing-source (dealer) values across the entire product
-// library, independent of the current search/type/dealer filter and independent of
-// which 100-product page is being viewed. Without this, the dropdown only showed
-// sources that happened to be on the current page. Capped for safety.
+// library. Instead of paging every product (the search API stops at 10,000 results),
+// repeatedly ask for ONE product whose dealer is not yet in the found set. Each call
+// discovers one new value, so the number of calls equals the number of sources + 1.
 async function collectAllDealerValues(accessToken: string): Promise<string[]> {
-  const values = new Set<string>();
-  let after: string | undefined = undefined;
-  const MAX_PAGES = 50; // up to 5000 products
+  const values: string[] = [];
+  const MAX_VALUES = 95; // HubSpot NOT_IN accepts up to 100 values per filter
 
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const body: any = {
-      filterGroups: [],
+  const searchOnce = async (body: any): Promise<any | null> => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const resp = await fetch('https://api.hubapi.com/crm/v3/objects/products/search', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (resp.status === 429) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        continue;
+      }
+      if (!resp.ok) {
+        console.error('Dealer-values scan failed:', resp.status, await resp.text());
+        return null;
+      }
+      return await resp.json();
+    }
+    console.error('Dealer-values scan: rate limited, giving up');
+    return null;
+  };
+
+  while (values.length < MAX_VALUES) {
+    const filters: any[] = [{ propertyName: 'dealer', operator: 'HAS_PROPERTY' }];
+    if (values.length > 0) {
+      filters.push({ propertyName: 'dealer', operator: 'NOT_IN', values });
+    }
+    const json = await searchOnce({
+      filterGroups: [{ filters }],
       properties: ['dealer'],
-      limit: 100,
-      sorts: [{ propertyName: 'name', direction: 'ASCENDING' }],
-    };
-    if (after) body.after = after;
-
-    const resp = await fetch('https://api.hubapi.com/crm/v3/objects/products/search', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+      limit: 1,
     });
-
-    if (!resp.ok) {
-      console.error('Dealer-values scan failed:', resp.status, await resp.text());
-      break;
-    }
-
-    const json = await resp.json();
-    for (const p of json.results || []) {
-      const d = (p.properties?.dealer || '').trim();
-      if (d) values.add(d);
-    }
-
-    after = json.paging?.next?.after;
-    if (!after) break;
+    if (!json) break;
+    const first = (json.results || [])[0];
+    const d = (first?.properties?.dealer || '').trim();
+    if (!d) break;
+    if (values.includes(d)) break; // safety: stop if HubSpot returns a value we already have
+    values.push(d);
   }
 
-  return [...values].sort();
+  return values.sort();
 }
 
 Deno.serve(async (req) => {
