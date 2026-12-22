@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { SectionCard, FieldGrid, Field } from "@/components/shared";
 import { Switch } from "@/components/ui/switch";
 import { Building2, FileSignature, FileText, Package, Users, Plus, Trash2, Download, Loader2 } from "lucide-react";
@@ -11,6 +11,19 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
+import { carryFields, type SourceSnapshot } from "@/lib/carryOver";
+import { billToAddress, shipToAddress } from "@/lib/companyAddress";
+import type { DocumentLineItem } from "@/lib/documentLineItems";
+import {
+  SHARED_FIELDS,
+  hasTypedHardware,
+  installUnits,
+  savedForUnit,
+  unitAccessories,
+  unpairedAccessories,
+  type AccessoryLine,
+  type InstallUnit,
+} from "@/lib/installation";
 
 export interface RemovedEquipmentItem {
   id: string;
@@ -35,18 +48,13 @@ export interface LabeledContacts {
   itContact: LabeledContact | null;
 }
 
-export interface LinkedAccessoryItem {
-  id: string;
-  model: string;
-  description: string;
-  quantity: number;
-  productType: string;
-  itemNumber?: string;
-}
+export type LinkedAccessoryItem = AccessoryLine;
 
 export interface InstallationFormData {
   // Selected line item
   selectedLineItemId: string;
+  /** When the rep last changed this sheet. */
+  editedAt?: string;
 
   // Installation Report fields
   meterBlack: string;
@@ -118,137 +126,102 @@ export interface InstallationFormData {
 
   // Removal Instructions
   removalInstructions: string;
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
 }
 
-interface QuoteLineItemRef {
-  id: string;
-  model: string;
-  description: string;
-  quantity: number;
-  productType?: string;
-  itemNumber?: string;
-  parentLineItemId?: string;
-}
-
 interface InstallationFormProps {
-  deal: any;
   company: any;
-  contacts: any[];
-  lineItems: any[];
   dealOwner: any;
   meterMethods: string[];
   ccaValue: string;
   portalId: string;
   onFormChange: (data: InstallationFormData) => void;
-  onLineItemSwitch?: (newLineItemId: string, currentFormData: InstallationFormData) => void;
-  savedConfig?: InstallationFormData;
+  /** Every sheet of this deal by unit id, including edits not saved yet. */
+  sheets: Record<string, InstallationFormData>;
+  /** Unit that was open last, so coming back to the tab reopens it. */
+  initialUnitId?: string;
   labeledContacts?: LabeledContacts;
-  quoteLineItems?: QuoteLineItemRef[];
+  items: DocumentLineItem[];
   defaultMeterMethod?: string;
 }
 
 const MAX_REMOVED_EQUIPMENT = 10;
 
+const emptyInstallation = (): InstallationFormData => ({
+  selectedLineItemId: "",
+  meterBlack: "",
+  meterColor: "",
+  meterTotal: "",
+  idNumber: "",
+  customerNumber: "",
+  customerNumberOverride: "",
+  salesRep: "",
+  meterMethod: "",
+  cca: "",
+  shipToCompany: "",
+  shipToAddress: "",
+  shipToCity: "",
+  shipToState: "",
+  shipToZip: "",
+  shipToAttn: "",
+  shipToPhone: "",
+  shipToEmail: "",
+  billToCompany: "",
+  billToAddress: "",
+  billToCity: "",
+  billToState: "",
+  billToZip: "",
+  billToAttn: "",
+  billToPhone: "",
+  billToEmail: "",
+  installedQty: 1,
+  installedModel: "",
+  installedDescription: "",
+  installedItemNumber: "",
+  installedSerial: "",
+  installedMacAddress: "",
+  installedIpAddress: "",
+  dealerSetupPrint: "",
+  printWindowsComputers: "",
+  printMacComputers: "",
+  allowPrintFromUSB: "",
+  allowMobilePrint: "",
+  dealerSetupScan: "",
+  scanWindowsComputers: "",
+  scanMacComputers: "",
+  emailAssigned: "",
+  emailPassword: "",
+  itContactName: "",
+  itContactPhone: "",
+  itContactEmail: "",
+  meterContactName: "",
+  meterContactPhone: "",
+  meterContactEmail: "",
+  removedEquipment: [],
+  removalInstructions: "",
+  linkedAccessories: [],
+});
+
 export function InstallationForm({
-  deal,
   company,
-  contacts,
-  lineItems,
   dealOwner,
   meterMethods,
   ccaValue,
   portalId,
   onFormChange,
-  onLineItemSwitch,
-  savedConfig,
+  sheets,
+  initialUnitId,
   labeledContacts,
-  quoteLineItems,
+  items,
   defaultMeterMethod,
 }: InstallationFormProps) {
-  // Helper: check if a line item is hardware
-  const isHardware = (item: any): boolean => {
-    const type = (item.productType || item.category || item.product_type || item.hs_product_type || "")
-      .toLowerCase()
-      .trim();
-    return type === "hardware" || type === "hw";
-  };
-
-  // Helper: check if a line item is a service item (excluded from installation docs)
-  const isService = (item: any): boolean => {
-    const type = (item.productType || item.category || item.product_type || item.hs_product_type || "")
-      .toLowerCase()
-      .trim();
-    return type === "service" || type === "svc";
-  };
-
-  // Filter line items to show only hardware
-  // Prefer quoteLineItems (live quote data) over raw HubSpot lineItems
-  const baseHardwareLineItems = (() => {
-    if (quoteLineItems && quoteLineItems.length > 0) {
-      // Use quote line items — productType is the field name
-      const hwItems = quoteLineItems
-        .filter((item) => isHardware(item))
-        .map((item) => ({
-          ...item,
-          name: item.description,
-          sku: item.model,
-          category: item.productType,
-        }));
-      // If no items are explicitly typed as hardware, treat ALL non-service items
-      // as installable. This handles products from HubSpot with no hs_product_type
-      // set, while keeping service lines (Delivery, Removal, etc.) off the doc.
-      if (hwItems.length === 0) {
-        return quoteLineItems
-          .filter((item) => !isService(item))
-          .map((item) => ({
-            ...item,
-            name: item.description,
-            sku: item.model,
-            category: item.productType || "Untyped",
-          }));
-      }
-      return hwItems;
-    }
-    // Fall back to HubSpot line items
-    const hwItems = lineItems.filter((item) => isHardware(item));
-    if (hwItems.length === 0 && lineItems.length > 0) {
-      return lineItems.filter((item) => !isService(item)); // Show all non-service if none are typed as hardware
-    }
-    return hwItems;
-  })();
-
-  // Track whether we're showing all (non-service) items vs just hardware
-  const showingAllItems = (() => {
-    if (quoteLineItems && quoteLineItems.length > 0) {
-      return (
-        quoteLineItems.filter((item) => isHardware(item)).length === 0 &&
-        quoteLineItems.filter((item) => !isService(item)).length > 0
-      );
-    }
-    return (
-      lineItems.filter((item) => isHardware(item)).length === 0 &&
-      lineItems.filter((item) => !isService(item)).length > 0
-    );
-  })();
-
-  // Expand hardware line items by quantity - each unit gets its own installation doc
-  // E.g., "Canon Printer qty:2" becomes "Canon Printer (1 of 2)" and "Canon Printer (2 of 2)"
-  const hardwareLineItems = baseHardwareLineItems.flatMap((item) => {
-    const qty = item.quantity || 1;
-    if (qty <= 1) {
-      return [{ ...item, instanceIndex: 1, totalInstances: 1 }];
-    }
-    return Array.from({ length: qty }, (_, i) => ({
-      ...item,
-      id: `${item.id}_${i + 1}`, // Create unique ID for each instance
-      instanceIndex: i + 1,
-      totalInstances: qty,
-      quantity: 1, // Each instance represents 1 unit
-    }));
-  });
+  const units = useMemo(() => installUnits(items), [items]);
+  const showingAllItems = items.length > 0 && !hasTypedHardware(items);
+  const unpaired = useMemo(() => unpairedAccessories(items), [items]);
 
   // Equipment pull from HubSpot
   const [equipmentAvailable, setEquipmentAvailable] = useState<boolean | null>(null);
@@ -273,8 +246,11 @@ export function InstallationForm({
   }, [portalId]);
 
   const pullEquipmentFromHubSpot = async () => {
-    const companyId = company?.hsObjectId || company?.id;
-    if (!companyId || !portalId) return;
+    const companyId = company?.companyId || company?.hsObjectId || company?.id;
+    if (!companyId || !portalId) {
+      toast.info("This deal has no company in HubSpot, so there is no equipment to pull");
+      return;
+    }
 
     setPullingEquipment(true);
     try {
@@ -313,227 +289,118 @@ export function InstallationForm({
     }
   };
 
-  const [formData, setFormData] = useState<InstallationFormData>({
-    selectedLineItemId: "",
-    meterBlack: "",
-    meterColor: "",
-    meterTotal: "",
-    idNumber: "",
-    customerNumber: company?.customerNumber || "",
-    customerNumberOverride: "",
-    salesRep: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
-    meterMethod: "",
-    cca: ccaValue || "",
-    // Ship To - use delivery address fields from HubSpot
-    shipToCompany: company?.name || "",
-    shipToAddress: company?.deliveryAddress || company?.address || "",
-    shipToCity: company?.deliveryCity || company?.city || "",
-    shipToState: company?.deliveryState || company?.state || "",
-    shipToZip: company?.deliveryZip || company?.zip || "",
-    shipToAttn: "",
-    shipToPhone: "",
-    shipToEmail: "",
-    // Bill To - use AP address fields from HubSpot
-    billToCompany: company?.name || "",
-    billToAddress: company?.apAddress || company?.address || "",
-    billToCity: company?.apCity || company?.city || "",
-    billToState: company?.apState || company?.state || "",
-    billToZip: company?.apZip || company?.zip || "",
-    billToAttn: "",
-    billToPhone: "",
-    billToEmail: "",
-    installedQty: 1,
-    installedModel: "",
-    installedDescription: "",
-    installedItemNumber: "",
-    installedSerial: "",
-    installedMacAddress: "",
-    installedIpAddress: "",
-    dealerSetupPrint: "",
-    printWindowsComputers: "",
-    printMacComputers: "",
-    allowPrintFromUSB: "",
-    allowMobilePrint: "",
-    dealerSetupScan: "",
-    scanWindowsComputers: "",
-    scanMacComputers: "",
-    emailAssigned: "",
-    emailPassword: "",
-    itContactName: "",
-    itContactPhone: "",
-    itContactEmail: "",
-    meterContactName: "",
-    meterContactPhone: "",
-    meterContactEmail: "",
-    removedEquipment: [],
-    removalInstructions: "",
-    linkedAccessories: [],
+  /**
+   * Fill a unit's sheet from the quote, the company and its contacts. Fields
+   * the rep has changed are left alone; see lib/carryOver.
+   */
+  const complete = (form: InstallationFormData, unit: InstallUnit): InstallationFormData => {
+    const ship = shipToAddress(company);
+    const bill = billToAddress(company);
+    const name = (c?: { firstName?: string; lastName?: string } | null) =>
+      `${c?.firstName || ""} ${c?.lastName || ""}`.trim();
+    const shipping = labeledContacts?.shippingContact;
+    const ap = labeledContacts?.apContact;
+    const it = labeledContacts?.itContact;
+
+    const next = carryFields(form, {
+      installedModel: unit.model,
+      installedDescription: unit.description || unit.name,
+      installedItemNumber: unit.itemNumber,
+      installedSerial: unit.serial,
+      salesRep: name(dealOwner),
+      cca: ccaValue,
+      customerNumber: company?.customerNumber,
+      meterMethod: defaultMeterMethod,
+      shipToCompany: company?.name,
+      shipToAddress: ship.street,
+      shipToCity: ship.city,
+      shipToState: ship.state,
+      shipToZip: ship.zip,
+      shipToAttn: name(shipping),
+      shipToPhone: shipping?.phone,
+      shipToEmail: shipping?.email,
+      billToCompany: company?.name,
+      billToAddress: bill.street,
+      billToCity: bill.city,
+      billToState: bill.state,
+      billToZip: bill.zip,
+      billToAttn: name(ap),
+      billToPhone: ap?.phone,
+      billToEmail: ap?.email,
+      itContactName: name(it),
+      itContactPhone: it?.phone,
+      itContactEmail: it?.email,
+    });
+    const linkedAccessories = unitAccessories(unit, items, form.linkedAccessories);
+    if (JSON.stringify(linkedAccessories) === JSON.stringify(form.linkedAccessories)) return next;
+    return { ...next, linkedAccessories };
+  };
+
+  /** Open a unit: its own sheet if there is one, else a new one. */
+  const openUnit = (unit: InstallUnit, from?: InstallationFormData): InstallationFormData => {
+    const saved = savedForUnit(sheets, unit);
+    const base: InstallationFormData = { ...emptyInstallation(), ...(saved || {}), selectedLineItemId: unit.id };
+    // A second identical machine goes to the same customer and network, so
+    // those answers carry over. Serial, MAC, IP and meters never do.
+    if (!saved && from) {
+      SHARED_FIELDS.forEach((f) => {
+        base[f] = from[f];
+        if (from.sources?.[f] !== undefined) base.sources = { ...(base.sources || {}), [f]: from.sources[f] };
+      });
+    }
+    return complete(base, unit);
+  };
+
+  const [formData, setFormData] = useState<InstallationFormData>(() => {
+    // With a single unit there is nothing to choose, so open it.
+    const first = units.find((u) => u.id === initialUnitId) || (units.length === 1 ? units[0] : undefined);
+    return first ? openUnit(first) : emptyInstallation();
   });
 
-  // Load saved config
+  const currentUnit = units.find((u) => u.id === formData.selectedLineItemId);
+
+  // Follow changes on the quote, company and contacts while the sheet is open.
   useEffect(() => {
-    if (savedConfig) {
-      setFormData((prev) => ({
-        ...prev,
-        ...savedConfig,
-        // Keep fresh HubSpot data for certain fields if not overridden
-        salesRep:
-          savedConfig.salesRep || (dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : ""),
-        cca: savedConfig.cca || ccaValue || "",
-        customerNumber: savedConfig.customerNumber || company?.customerNumber || "",
-        // Use saved config for addresses, but fall back to HubSpot data if empty
-        shipToAddress: savedConfig.shipToAddress || company?.deliveryAddress || company?.address || "",
-        shipToCity: savedConfig.shipToCity || company?.deliveryCity || company?.city || "",
-        shipToState: savedConfig.shipToState || company?.deliveryState || company?.state || "",
-        shipToZip: savedConfig.shipToZip || company?.deliveryZip || company?.zip || "",
-        billToAddress: savedConfig.billToAddress || company?.apAddress || company?.address || "",
-        billToCity: savedConfig.billToCity || company?.apCity || company?.city || "",
-        billToState: savedConfig.billToState || company?.apState || company?.state || "",
-        billToZip: savedConfig.billToZip || company?.apZip || company?.zip || "",
-      }));
-    }
-  }, [savedConfig, dealOwner, ccaValue, company]);
-
-  // Update customer number when company data loads
-  useEffect(() => {
-    if (company?.customerNumber && !formData.customerNumber && !formData.customerNumberOverride) {
-      setFormData((prev) => ({
-        ...prev,
-        customerNumber: company.customerNumber,
-      }));
-    }
-  }, [company?.customerNumber]);
-
-  // Carry over the deal's meter method (from the service agreement or line items)
-  // into the installation document when it has not been set yet.
-  useEffect(() => {
-    if (defaultMeterMethod && !formData.meterMethod) {
-      setFormData((prev) => (prev.meterMethod ? prev : { ...prev, meterMethod: defaultMeterMethod }));
-    }
-  }, [defaultMeterMethod]);
-
-  // Pre-fill labeled contacts (Ship To, Bill To, IT Contact) when available
-  // Apply labeled contacts to fill empty fields - check saved config values too
-  // Pre-fill labeled contacts - runs after initial load to fill empty fields
-  useEffect(() => {
-    if (!labeledContacts) return;
-
-    // Small delay to ensure savedConfig has been applied first
-    const timer = setTimeout(() => {
-      setFormData((prev) => {
-        const updates: Partial<InstallationFormData> = {};
-
-        // Shipping contact -> Ship To ATTN, Email, Phone
-        if (labeledContacts.shippingContact) {
-          const c = labeledContacts.shippingContact;
-          // Apply if current value is empty (regardless of savedConfig - we want fresh data if empty)
-          if (!prev.shipToAttn || prev.shipToAttn.trim() === "") {
-            const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
-            if (name) updates.shipToAttn = name;
-          }
-          if (!prev.shipToEmail || prev.shipToEmail.trim() === "") {
-            if (c.email) updates.shipToEmail = c.email;
-          }
-          if (!prev.shipToPhone || prev.shipToPhone.trim() === "") {
-            if (c.phone) updates.shipToPhone = c.phone;
-          }
-        }
-
-        // AP contact -> Bill To ATTN, Email, Phone
-        if (labeledContacts.apContact) {
-          const c = labeledContacts.apContact;
-          if (!prev.billToAttn || prev.billToAttn.trim() === "") {
-            const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
-            if (name) updates.billToAttn = name;
-          }
-          if (!prev.billToEmail || prev.billToEmail.trim() === "") {
-            if (c.email) updates.billToEmail = c.email;
-          }
-          if (!prev.billToPhone || prev.billToPhone.trim() === "") {
-            if (c.phone) updates.billToPhone = c.phone;
-          }
-        }
-
-        // IT contact -> IT Contact fields
-        if (labeledContacts.itContact) {
-          const c = labeledContacts.itContact;
-          if (!prev.itContactName || prev.itContactName.trim() === "") {
-            const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
-            if (name) updates.itContactName = name;
-          }
-          if (!prev.itContactEmail || prev.itContactEmail.trim() === "") {
-            if (c.email) updates.itContactEmail = c.email;
-          }
-          if (!prev.itContactPhone || prev.itContactPhone.trim() === "") {
-            if (c.phone) updates.itContactPhone = c.phone;
-          }
-        }
-
-        if (Object.keys(updates).length > 0) {
-          console.log("Applying labeled contacts:", updates);
-          return { ...prev, ...updates };
-        }
-        return prev;
-      });
-    }, 100);
-
-    return () => clearTimeout(timer);
-  }, [labeledContacts]);
-
-  // Update form when line item is selected
-  useEffect(() => {
-    if (formData.selectedLineItemId) {
-      // Use hardwareLineItems to find expanded items (e.g., id_1, id_2 for qty > 1)
-      const selectedItem = hardwareLineItems.find((item) => item.id === formData.selectedLineItemId);
-      if (selectedItem) {
-        // Find linked accessories from quote line items
-        // For expanded items (id_1, id_2), match on the base ID (before the underscore)
-        const baseId = formData.selectedLineItemId.includes("_")
-          ? formData.selectedLineItemId.split("_").slice(0, -1).join("_")
-          : formData.selectedLineItemId;
-
-        const accessories: LinkedAccessoryItem[] = (quoteLineItems || [])
-          .filter((ql) => ql.parentLineItemId === baseId || ql.parentLineItemId === formData.selectedLineItemId)
-          .map((ql) => ({
-            id: ql.id,
-            model: ql.model,
-            description: ql.description,
-            quantity: ql.quantity,
-            productType: ql.productType || "",
-            itemNumber: ql.itemNumber || "",
-          }));
-
-        setFormData((prev) => ({
-          ...prev,
-          installedQty: selectedItem.quantity || 1,
-          installedModel: selectedItem.model || selectedItem.sku || "",
-          installedDescription: selectedItem.description || selectedItem.name || "",
-          installedItemNumber: selectedItem.itemNumber || "",
-          linkedAccessories: accessories,
-        }));
-      }
-    }
-  }, [formData.selectedLineItemId, lineItems, quoteLineItems]);
+    if (!currentUnit) return;
+    setFormData((prev) => (prev.selectedLineItemId === currentUnit.id ? complete(prev, currentUnit) : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, company, dealOwner, ccaValue, labeledContacts, defaultMeterMethod]);
 
   // Notify parent of changes
   useEffect(() => {
-    onFormChange(formData);
+    if (formData.selectedLineItemId) onFormChange(formData);
   }, [formData, onFormChange]);
 
   const updateField = <K extends keyof InstallationFormData>(field: K, value: InstallationFormData[K]) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
   };
 
-  const handleLineItemChange = useCallback(
-    (newLineItemId: string) => {
-      // If switching items and there's current data, notify parent to save first
-      if (formData.selectedLineItemId && formData.selectedLineItemId !== newLineItemId && onLineItemSwitch) {
-        onLineItemSwitch(newLineItemId, formData);
-      }
-      updateField("selectedLineItemId", newLineItemId);
-    },
-    [formData, onLineItemSwitch],
-  );
+  // The sheet being left is already in `sheets`, and its save is queued under
+  // its own id, so switching cannot lose it.
+  const handleLineItemChange = (unitId: string) => {
+    const unit = units.find((u) => u.id === unitId);
+    if (unit) setFormData((prev) => openUnit(unit, prev.selectedLineItemId ? prev : undefined));
+  };
+
+  const updateAccessoryQuantity = (id: string, value: string) => {
+    const quantity = Math.max(0, parseInt(value, 10) || 0);
+    setFormData((prev) => ({
+      ...prev,
+      linkedAccessories: prev.linkedAccessories.map((a) => (a.id === id ? { ...a, quantity, quantityEdited: true } : a)),
+    }));
+  };
+
+  const resetAccessoryQuantity = (id: string) => {
+    if (!currentUnit) return;
+    setFormData((prev) => ({
+      ...prev,
+      linkedAccessories: unitAccessories(
+        currentUnit,
+        items,
+        prev.linkedAccessories.map((a) => (a.id === id ? { ...a, quantityEdited: false } : a)),
+      ),
+    }));
+  };
 
   const addRemovedEquipment = () => {
     if (formData.removedEquipment.length >= MAX_REMOVED_EQUIPMENT) {
@@ -584,8 +451,8 @@ export function InstallationForm({
         description="Choose which item this installation document covers"
         action={
           <Badge variant="secondary">
-            {hardwareLineItems.length} {showingAllItems ? "item" : "hardware item"}
-            {hardwareLineItems.length !== 1 ? "s" : ""}
+            {units.length} {showingAllItems ? "item" : "unit"}
+            {units.length !== 1 ? "s" : ""}
           </Badge>
         }
       >
@@ -600,17 +467,16 @@ export function InstallationForm({
             <SelectValue placeholder="Select a hardware item to create installation doc..." />
           </SelectTrigger>
           <SelectContent>
-            {hardwareLineItems.map((item) => (
-              <SelectItem key={item.id} value={item.id}>
-                {item.model || item.sku || item.name}
-                {item.totalInstances > 1 ? ` (${item.instanceIndex} of ${item.totalInstances})` : ""}
-                {" - "}
-                {item.description || item.name}
+            {units.map((unit) => (
+              <SelectItem key={unit.id} value={unit.id}>
+                {unit.name}
+                {unit.totalInstances > 1 ? ` (${unit.instanceIndex} of ${unit.totalInstances})` : ""}
+                {sheets[unit.id]?.installedSerial ? ` - S/N ${sheets[unit.id].installedSerial}` : ""}
               </SelectItem>
             ))}
-            {hardwareLineItems.length === 0 && (
+            {units.length === 0 && (
               <SelectItem value="none" disabled>
-                No hardware items found
+                Add equipment on the Quote tab first
               </SelectItem>
             )}
           </SelectContent>
@@ -663,7 +529,10 @@ export function InstallationForm({
                 <Label>Customer Number</Label>
                 <Input
                   value={getEffectiveCustomerNumber() || ""}
-                  onChange={(e) => updateField("customerNumberOverride", e.target.value)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setFormData((prev) => ({ ...prev, customerNumberOverride: v, ...(v ? {} : { customerNumber: "" }) }));
+                  }}
                   className="h-8 text-sm"
                   placeholder={formData.customerNumber || "From HubSpot"}
                 />
@@ -770,24 +639,65 @@ export function InstallationForm({
             {/* Linked Accessories */}
             {formData.linkedAccessories.length > 0 && (
               <div className="mt-4">
-                <Label className="text-xs font-medium text-muted-foreground mb-2 block">
-                  Linked Accessories / Software
-                </Label>
+                <div className="flex items-baseline justify-between mb-2">
+                  <Label className="text-xs font-medium text-muted-foreground">Accessories on this unit</Label>
+                  {currentUnit && currentUnit.totalInstances > 1 && (
+                    <span className="text-[11px] text-muted-foreground">
+                      Quote quantities split across {currentUnit.totalInstances} units
+                    </span>
+                  )}
+                </div>
                 <div className="space-y-1">
                   {formData.linkedAccessories.map((acc) => (
-                    <div key={acc.id} className="grid grid-cols-12 gap-3 items-center bg-muted/30 rounded px-2 py-1">
-                      <div className="col-span-1 text-xs text-center">{acc.quantity}</div>
-                      <div className="col-span-3 text-xs">{acc.model}</div>
-                      <div className="col-span-6 text-xs text-muted-foreground">{acc.description}</div>
-                      <div className="col-span-2">
-                        <Badge variant="secondary" className="text-[10px]">
-                          {acc.productType}
-                        </Badge>
+                    <div
+                      key={acc.id}
+                      className={`flex items-center gap-3 bg-muted/30 rounded px-2 py-1.5 ${acc.quantity === 0 ? "opacity-60" : ""}`}
+                    >
+                      <Input
+                        type="number"
+                        min={0}
+                        aria-label={`Quantity of ${acc.model} on this unit`}
+                        value={acc.quantity}
+                        onFocus={(e) => e.target.select()}
+                        onChange={(e) => updateAccessoryQuantity(acc.id, e.target.value)}
+                        className="h-8 w-16 shrink-0 text-sm text-center"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-medium truncate" title={acc.model}>
+                          {acc.model}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground truncate">
+                          {[
+                            acc.itemNumber && `Item # ${acc.itemNumber}`,
+                            acc.description && acc.description !== acc.model && acc.description,
+                            acc.quantity === 0 && "not printed on this sheet",
+                          ]
+                            .filter(Boolean)
+                            .join(" - ")}
+                        </div>
                       </div>
+                      {acc.quantityEdited && (
+                        <button
+                          type="button"
+                          onClick={() => resetAccessoryQuantity(acc.id)}
+                          className="text-[11px] text-muted-foreground hover:text-foreground underline shrink-0"
+                        >
+                          Reset to quote
+                        </button>
+                      )}
+                      <Badge variant="secondary" className="text-[10px] shrink-0">
+                        {acc.productType || "Accessory"}
+                      </Badge>
                     </div>
                   ))}
                 </div>
               </div>
+            )}
+            {unpaired.length > 0 && (
+              <p className="mt-3 text-xs text-amber-700">
+                Not on any installation sheet because {unpaired.length === 1 ? "it is" : "they are"} not paired with a unit
+                on the Quote tab: {unpaired.map((i) => i.name).join(", ")}
+              </p>
             )}
           </SectionCard>
 

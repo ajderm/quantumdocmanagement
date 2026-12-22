@@ -1,6 +1,5 @@
 import { useState, useRef, useCallback, useEffect, useMemo, lazy, Suspense } from "react";
 
-type TimerId = ReturnType<typeof setTimeout>;
 import { HubSpotProvider, useHubSpot } from "@/hooks/useHubSpot";
 import { supabase } from "@/integrations/supabase/client";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -50,10 +49,20 @@ import {
   PanelLeftOpen,
   PanelLeftClose,
 } from "lucide-react";
-import { QuoteForm, QuoteFormData } from "@/components/quote/QuoteForm";
+import { QuoteForm, QuoteFormData, type QuotePatch } from "@/components/quote/QuoteForm";
 import { QuotePreview } from "@/components/quote/QuotePreview";
 import { QuoteAdditionalCosts } from "@/components/quote/QuoteAdditionalCosts";
-import { computeCommissionTotals, mapQuoteLineItemsToCommission, buyoutFromQuoteConfig } from "@/components/commission/commissionCalc";
+import { computeCommissionTotals, buyoutFromQuoteConfig } from "@/components/commission/commissionCalc";
+import { cn } from "@/lib/utils";
+import { companyWithQuoteEdits } from "@/lib/companyAddress";
+import { completeCommission, syncCommissionWithQuote } from "@/lib/commissionSync";
+import { documentLineItems } from "@/lib/documentLineItems";
+import { installUnits, withCapturedDetails } from "@/lib/installation";
+import { completeLease, emptyLease } from "@/lib/leasePrefill";
+import { formatPhone } from "@/lib/phone";
+import { fitOnePage, inkRows, planPages } from "@/lib/pdfPages";
+import { completeAgreement, formatMoney, reviveDate } from "@/lib/serviceAgreement";
+import { documentKey, useDocumentAutosave } from "@/hooks/useDocumentAutosave";
 import { todayLocalDateString } from "@/lib/dateUtils";
 import { normalizeTransactionType } from "@/lib/transactionType";
 import { useDocumentEngine } from "@/hooks/useDocumentEngine";
@@ -72,7 +81,7 @@ import { SummaryRail, type SummaryMetric } from "@/components/shared";
 import { quantumLogo } from "@/assets/quantumLogo";
 import { InstallationForm, InstallationFormData } from "@/components/installation/InstallationForm";
 import { InstallationPreview } from "@/components/installation/InstallationPreview";
-import { ServiceAgreementForm, ServiceAgreementFormData, resolveSupplyOptions, supplyDefault } from "@/components/service-agreement/ServiceAgreementForm";
+import { ServiceAgreementForm, ServiceAgreementFormData, agreementUnits, resolveSupplyOptions, supplyDefault } from "@/components/service-agreement/ServiceAgreementForm";
 import { ServiceAgreementPreview } from "@/components/service-agreement/ServiceAgreementPreview";
 import { FMVLeaseForm, FMVLeaseFormData } from "@/components/fmv-lease/FMVLeaseForm";
 import { FMVLeasePreview } from "@/components/fmv-lease/FMVLeasePreview";
@@ -87,6 +96,7 @@ import { InterterritorialPreview } from "@/components/interterritorial/Interterr
 import { NewCustomerForm, NewCustomerFormData } from "@/components/new-customer/NewCustomerForm";
 import { NewCustomerPreview } from "@/components/new-customer/NewCustomerPreview";
 import RelocationForm, {
+  completeRelocation,
   RelocationFormData,
   getDefaultRelocationFormData,
 } from "@/components/relocation/RelocationForm";
@@ -190,12 +200,18 @@ interface DocumentTerms {
 }
 
 // Auto-save debounce delay in milliseconds
-const AUTO_SAVE_DELAY = 3000;
+
+/** Where each saved document type sits in the bulk response. */
+const CONFIG_FIELDS: Record<string, string> = {
+  quote: "quote", service_agreement: "serviceAgreement", fmv_lease: "fmvLease", loi: "loi", lease_return: "leaseReturn",
+  interterritorial: "interterritorial", new_customer: "newCustomer", relocation: "relocation", removal: "removal", commission: "commission",
+  installation: "installation", lease_funding: "leaseFunding", custom_document: "customDocuments",
+};
 
 function DocumentHubContent() {
   const {
     deal,
-    company,
+    company: hubspotCompany,
     contacts,
     lineItems,
     dealOwner,
@@ -210,6 +226,11 @@ function DocumentHubContent() {
     objectType,
     ticketInfo,
   } = useHubSpot();
+
+  const crmCompany = useMemo(
+    () => (hubspotCompany ? { ...hubspotCompany, phone: formatPhone(hubspotCompany.phone) } : hubspotCompany),
+    [hubspotCompany],
+  );
 
   // App-wide confirmation dialog (native confirm() is blocked in the sandboxed iframe)
   const confirm = useConfirm();
@@ -317,143 +338,94 @@ function DocumentHubContent() {
   const [previewRendering, setPreviewRendering] = useState(false);
   const [formData, setFormData] = useState<QuoteFormData | null>(null);
   const [savedConfig, setSavedConfig] = useState<QuoteFormData | null>(null);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const [lastSavedData, setLastSavedData] = useState<string | null>(null);
+  // Changes made to the quote outside its form: a restored version or template
+  // replaces it, a new quote number or HubSpot product id is patched in.
+  const [quoteReplacement, setQuoteReplacement] = useState<{ rev: number; config: QuoteFormData } | null>(null);
+  const [quotePatch, setQuotePatch] = useState<QuotePatch | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
-  const autoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const formDataRef = useRef<QuoteFormData | null>(null);
 
   // Installation state
   const [installationFormData, setInstallationFormData] = useState<InstallationFormData | null>(null);
-  const [installationSavedConfig, setInstallationSavedConfig] = useState<Record<string, InstallationFormData>>({});
+  // Every sheet by unit id, saved or not yet saved.
+  const [installationSheets, setInstallationSheets] = useState<Record<string, InstallationFormData>>({});
+  const installationSheetsRef = useRef(installationSheets);
+  installationSheetsRef.current = installationSheets;
   const [installationGenerating, setInstallationGenerating] = useState(false);
   const [installationSaving, setInstallationSaving] = useState(false);
   const [showInstallationPreview, setShowInstallationPreview] = useState(false);
-  const [installationHasUnsavedChanges, setInstallationHasUnsavedChanges] = useState(false);
-  const [installationLastSavedData, setInstallationLastSavedData] = useState<string | null>(null);
   const installationPreviewRef = useRef<HTMLDivElement>(null);
-  const installationAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const installationFormDataRef = useRef<InstallationFormData | null>(null);
 
   // Service Agreement state
   const [serviceAgreementFormData, setServiceAgreementFormData] = useState<ServiceAgreementFormData | null>(null);
-  const [serviceAgreementSavedConfig, setServiceAgreementSavedConfig] = useState<ServiceAgreementFormData | null>(null);
+  const [hasSavedAgreement, setHasSavedAgreement] = useState(false);
   const [serviceAgreementGenerating, setServiceAgreementGenerating] = useState(false);
   const [serviceAgreementSaving, setServiceAgreementSaving] = useState(false);
   const [showServiceAgreementPreview, setShowServiceAgreementPreview] = useState(false);
-  const [serviceAgreementHasUnsavedChanges, setServiceAgreementHasUnsavedChanges] = useState(false);
-  const [serviceAgreementLastSavedData, setServiceAgreementLastSavedData] = useState<string | null>(null);
   const serviceAgreementPreviewRef = useRef<HTMLDivElement>(null);
-  const serviceAgreementAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const serviceAgreementFormDataRef = useRef<ServiceAgreementFormData | null>(null);
 
   // FMV Lease state
   const [fmvLeaseFormData, setFmvLeaseFormData] = useState<FMVLeaseFormData | null>(null);
-  const [fmvLeaseSavedConfig, setFmvLeaseSavedConfig] = useState<FMVLeaseFormData | null>(null);
   const [fmvLeaseGenerating, setFmvLeaseGenerating] = useState(false);
   const [fmvLeaseSaving, setFmvLeaseSaving] = useState(false);
   const [showFMVLeasePreview, setShowFMVLeasePreview] = useState(false);
-  const [fmvLeaseHasUnsavedChanges, setFmvLeaseHasUnsavedChanges] = useState(false);
-  const [fmvLeaseLastSavedData, setFmvLeaseLastSavedData] = useState<string | null>(null);
   const fmvLeasePreviewRef = useRef<HTMLDivElement>(null);
-  const fmvLeaseAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const fmvLeaseFormDataRef = useRef<FMVLeaseFormData | null>(null);
 
   // Lease Funding state (per-line-item like Installation)
   const [leaseFundingFormData, setLeaseFundingFormData] = useState<LeaseFundingFormData | null>(null);
-  const [leaseFundingSavedConfig, setLeaseFundingSavedConfig] = useState<Record<string, LeaseFundingFormData>>({});
+  const [leaseFundingSheets, setLeaseFundingSheets] = useState<Record<string, LeaseFundingFormData>>({});
   const [leaseFundingGenerating, setLeaseFundingGenerating] = useState(false);
   const [leaseFundingSaving, setLeaseFundingSaving] = useState(false);
   const [showLeaseFundingPreview, setShowLeaseFundingPreview] = useState(false);
-  const [leaseFundingHasUnsavedChanges, setLeaseFundingHasUnsavedChanges] = useState(false);
-  const [leaseFundingLastSavedData, setLeaseFundingLastSavedData] = useState<string | null>(null);
   const leaseFundingPreviewRef = useRef<HTMLDivElement>(null);
-  const leaseFundingAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const leaseFundingFormDataRef = useRef<LeaseFundingFormData | null>(null);
 
   // LOI state
   const [loiFormData, setLoiFormData] = useState<LoiFormData | null>(null);
-  const [loiSavedConfig, setLoiSavedConfig] = useState<LoiFormData | null>(null);
   const [loiGenerating, setLoiGenerating] = useState(false);
   const [loiSaving, setLoiSaving] = useState(false);
   const [showLoiPreview, setShowLoiPreview] = useState(false);
-  const [loiHasUnsavedChanges, setLoiHasUnsavedChanges] = useState(false);
-  const [loiLastSavedData, setLoiLastSavedData] = useState<string | null>(null);
   const loiPreviewRef = useRef<HTMLDivElement>(null);
-  const loiAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const loiFormDataRef = useRef<LoiFormData | null>(null);
 
   // Lease Return state
   const [leaseReturnFormData, setLeaseReturnFormData] = useState<LeaseReturnFormData | null>(null);
-  const [leaseReturnSavedConfig, setLeaseReturnSavedConfig] = useState<LeaseReturnFormData | null>(null);
   const [leaseReturnGenerating, setLeaseReturnGenerating] = useState(false);
   const [leaseReturnSaving, setLeaseReturnSaving] = useState(false);
   const [showLeaseReturnPreview, setShowLeaseReturnPreview] = useState(false);
-  const [leaseReturnHasUnsavedChanges, setLeaseReturnHasUnsavedChanges] = useState(false);
-  const [leaseReturnLastSavedData, setLeaseReturnLastSavedData] = useState<string | null>(null);
   const leaseReturnPreviewRef = useRef<HTMLDivElement>(null);
-  const leaseReturnAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const leaseReturnFormDataRef = useRef<LeaseReturnFormData | null>(null);
 
   // Interterritorial state
   const [interterritorialFormData, setInterterritorialFormData] = useState<InterterritorialFormData | null>(null);
-  const [interterritorialSavedConfig, setInterterritorialSavedConfig] = useState<InterterritorialFormData | null>(null);
   const [interterritorialGenerating, setInterterritorialGenerating] = useState(false);
   const [interterritorialSaving, setInterterritorialSaving] = useState(false);
   const [showInterterritorialPreview, setShowInterterritorialPreview] = useState(false);
-  const [interterritorialHasUnsavedChanges, setInterterritorialHasUnsavedChanges] = useState(false);
-  const [interterritorialLastSavedData, setInterterritorialLastSavedData] = useState<string | null>(null);
   const interterritorialPreviewRef = useRef<HTMLDivElement>(null);
-  const interterritorialAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const interterritorialFormDataRef = useRef<InterterritorialFormData | null>(null);
 
   // New Customer state
   const [newCustomerFormData, setNewCustomerFormData] = useState<NewCustomerFormData | null>(null);
-  const [newCustomerSavedConfig, setNewCustomerSavedConfig] = useState<NewCustomerFormData | null>(null);
   const [newCustomerGenerating, setNewCustomerGenerating] = useState(false);
   const [newCustomerSaving, setNewCustomerSaving] = useState(false);
   const [showNewCustomerPreview, setShowNewCustomerPreview] = useState(false);
-  const [newCustomerHasUnsavedChanges, setNewCustomerHasUnsavedChanges] = useState(false);
-  const [newCustomerLastSavedData, setNewCustomerLastSavedData] = useState<string | null>(null);
   const newCustomerPreviewRef = useRef<HTMLDivElement>(null);
-  const newCustomerAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const newCustomerFormDataRef = useRef<NewCustomerFormData | null>(null);
 
   // Relocation state
   const [relocationFormData, setRelocationFormData] = useState<RelocationFormData | null>(null);
-  const [relocationSavedConfig, setRelocationSavedConfig] = useState<RelocationFormData | null>(null);
   const [relocationGenerating, setRelocationGenerating] = useState(false);
   const [relocationSaving, setRelocationSaving] = useState(false);
   const [showRelocationPreview, setShowRelocationPreview] = useState(false);
-  const [relocationHasUnsavedChanges, setRelocationHasUnsavedChanges] = useState(false);
-  const [relocationLastSavedData, setRelocationLastSavedData] = useState<string | null>(null);
   const relocationPreviewRef = useRef<HTMLDivElement>(null);
-  const relocationAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const relocationFormDataRef = useRef<RelocationFormData | null>(null);
 
   // Removal state
   const [removalFormData, setRemovalFormData] = useState<RemovalFormData | null>(null);
-  const [removalSavedConfig, setRemovalSavedConfig] = useState<RemovalFormData | null>(null);
   const [removalGenerating, setRemovalGenerating] = useState(false);
   const [removalSaving, setRemovalSaving] = useState(false);
   const [showRemovalPreview, setShowRemovalPreview] = useState(false);
-  const [removalHasUnsavedChanges, setRemovalHasUnsavedChanges] = useState(false);
-  const [removalLastSavedData, setRemovalLastSavedData] = useState<string | null>(null);
   const removalPreviewRef = useRef<HTMLDivElement>(null);
-  const removalAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const removalFormDataRef = useRef<RemovalFormData | null>(null);
 
   // Commission state
   const [commissionFormData, setCommissionFormData] = useState<CommissionFormData | null>(null);
-  const [commissionSavedConfig, setCommissionSavedConfig] = useState<CommissionFormData | null>(null);
   const [commissionGenerating, setCommissionGenerating] = useState(false);
   const [commissionSaving, setCommissionSaving] = useState(false);
   const [showCommissionPreview, setShowCommissionPreview] = useState(false);
-  const [commissionHasUnsavedChanges, setCommissionHasUnsavedChanges] = useState(false);
-  const [commissionLastSavedData, setCommissionLastSavedData] = useState<string | null>(null);
   const commissionPreviewRef = useRef<HTMLDivElement>(null);
-  const commissionAutoSaveTimeoutRef = useRef<TimerId | null>(null);
-  const commissionFormDataRef = useRef<CommissionFormData | null>(null);
 
   // Dealer info and settings
   const [dealerInfo, setDealerInfo] = useState<DealerInfo | null>(null);
@@ -542,6 +514,8 @@ function DocumentHubContent() {
 
   // configsLoaded gate: prevents forms from rendering before saved configs are fetched
   const [configsLoaded, setConfigsLoaded] = useState(false);
+  const [configsFailed, setConfigsFailed] = useState(false);
+  const autosave = useDocumentAutosave(portalId, deal?.hsObjectId);
 
   // Branch offices for this portal. Empty for portals that have none, which
   // is the normal case: those keep the dealer account address everywhere.
@@ -552,7 +526,6 @@ function DocumentHubContent() {
   // Custom Documents state
   const [customDocuments, setCustomDocuments] = useState<CustomDocument[]>([]);
   const [customDocFormData, setCustomDocFormData] = useState<Record<string, Record<string, any>>>({});
-  const [customDocSavedConfig, setCustomDocSavedConfig] = useState<Record<string, Record<string, any>>>({});
   const [customDocGenerating, setCustomDocGenerating] = useState<Record<string, boolean>>({});
   const [customDocSaving, setCustomDocSaving] = useState<Record<string, boolean>>({});
   const [showCustomDocPreview, setShowCustomDocPreview] = useState<Record<string, boolean>>({});
@@ -567,161 +540,196 @@ function DocumentHubContent() {
   // arrive after first render.
   const [selectedTab, setSelectedTab] = useState<string | null>(null);
 
-  // Keep formDataRef in sync with formData
-  useEffect(() => {
-    formDataRef.current = formData;
-  }, [formData]);
+  // Equipment for every document: the live quote, else HubSpot's line items.
+  const quoteItems = formData?.lineItems ?? savedConfig?.lineItems;
+  const quoteForDocuments = formData ?? savedConfig;
+  const itemsCleared = !!quoteForDocuments?.itemsCleared;
+  const quotedItems = useMemo(() => documentLineItems(quoteItems, lineItems, itemsCleared), [quoteItems, lineItems, itemsCleared]);
+  // Serials and locations typed on the agreement or an installation sheet
+  // belong to the machine, so every other document gets them too.
+  const agreementSerials = serviceAgreementFormData?.serials;
+  const agreementLocations = serviceAgreementFormData?.locations;
+  const itemsForInstallation = useMemo(
+    () => withCapturedDetails(quotedItems, undefined, { serials: agreementSerials, locations: agreementLocations }),
+    [quotedItems, agreementSerials, agreementLocations],
+  );
+  const documentItems = useMemo(
+    () => withCapturedDetails(quotedItems, installationSheets, { serials: agreementSerials, locations: agreementLocations }),
+    [quotedItems, installationSheets, agreementSerials, agreementLocations],
+  );
+  // The customer as corrected on the quote, for every document but the quote.
+  const company = useMemo(
+    () => companyWithQuoteEdits(crmCompany, quoteForDocuments),
+    [
+      crmCompany, quoteForDocuments?.sources, quoteForDocuments?.companyName, quoteForDocuments?.phone, quoteForDocuments?.address,
+      quoteForDocuments?.address2, quoteForDocuments?.city, quoteForDocuments?.state, quoteForDocuments?.zip,
+    ], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  // Only the figures the agreement uses, so typing elsewhere on the quote does
+  // not re-run it.
+  const agreementQuote = useMemo(
+    () =>
+      quoteForDocuments
+        ? {
+            includedBWCopies: quoteForDocuments.includedBWCopies,
+            includedColorCopies: quoteForDocuments.includedColorCopies,
+            overageBWRate: quoteForDocuments.overageBWRate,
+            overageColorRate: quoteForDocuments.overageColorRate,
+            serviceBaseRate: quoteForDocuments.serviceBaseRate,
+            baseRateManuallySet: quoteForDocuments.baseRateManuallySet,
+            serviceBillingPeriod: quoteForDocuments.serviceBillingPeriod || "monthly",
+          }
+        : null,
+    [
+      quoteForDocuments?.includedBWCopies,
+      quoteForDocuments?.includedColorCopies,
+      quoteForDocuments?.overageBWRate,
+      quoteForDocuments?.overageColorRate,
+      quoteForDocuments?.serviceBaseRate,
+      quoteForDocuments?.baseRateManuallySet,
+      quoteForDocuments?.serviceBillingPeriod,
+    ], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  // Most deals have no contact labelled "Shipping". If the deal has exactly one
+  // contact, that is who the paperwork is addressed to. With several, guessing
+  // would put the wrong name on a document, so it stays blank. The accounts
+  // payable contact is never guessed.
+  const documentContacts = useMemo(() => {
+    type Contact = { firstName?: string; lastName?: string; email?: string; phone?: string } | null | undefined;
+    const tidy = (c: Contact) =>
+      c
+        ? {
+            firstName: (c.firstName || "").trim(),
+            lastName: (c.lastName || "").trim(),
+            email: c.email || "",
+            phone: formatPhone(c.phone),
+          }
+        : null;
+    return {
+      shippingContact: tidy(labeledContacts?.shippingContact || (contacts?.length === 1 ? contacts[0] : null)),
+      apContact: tidy(labeledContacts?.apContact),
+      itContact: tidy(labeledContacts?.itContact),
+    };
+  }, [labeledContacts, contacts]);
+  // Custom documents read HubSpot property names; the live quote's values win.
+  const customDocItems = useMemo(
+    () => documentItems.map((i) => ({ ...(lineItems.find((l) => l.id === i.crmId) || {}), ...i })),
+    [documentItems, lineItems],
+  );
 
-  // Keep installationFormDataRef in sync
-  useEffect(() => {
-    installationFormDataRef.current = installationFormData;
-  }, [installationFormData]);
-
-  // Keep serviceAgreementFormDataRef in sync
-  useEffect(() => {
-    serviceAgreementFormDataRef.current = serviceAgreementFormData;
-  }, [serviceAgreementFormData]);
-
-  // Keep fmvLeaseFormDataRef in sync
-  useEffect(() => {
-    fmvLeaseFormDataRef.current = fmvLeaseFormData;
-  }, [fmvLeaseFormData]);
-
-  // Keep leaseFundingFormDataRef in sync
-  useEffect(() => {
-    leaseFundingFormDataRef.current = leaseFundingFormData;
-  }, [leaseFundingFormData]);
-
-  // Keep leaseReturnFormDataRef in sync
-  useEffect(() => {
-    leaseReturnFormDataRef.current = leaseReturnFormData;
-  }, [leaseReturnFormData]);
-
-  // Keep interterritorialFormDataRef in sync
-  useEffect(() => {
-    interterritorialFormDataRef.current = interterritorialFormData;
-  }, [interterritorialFormData]);
-
-  // Keep newCustomerFormDataRef in sync
-  useEffect(() => {
-    newCustomerFormDataRef.current = newCustomerFormData;
-  }, [newCustomerFormData]);
-
-  // Keep relocationFormDataRef in sync
-  useEffect(() => {
-    relocationFormDataRef.current = relocationFormData;
-  }, [relocationFormData]);
-
-  // Keep removalFormDataRef in sync
-  useEffect(() => {
-    removalFormDataRef.current = removalFormData;
-  }, [removalFormData]);
-
-  // Keep commissionFormDataRef in sync
-  useEffect(() => {
-    commissionFormDataRef.current = commissionFormData;
-  }, [commissionFormData]);
-
-  // Ensure commission state exists even if the Commission tab was never opened,
-  // so the Quote-page Additional Costs section has a single source of truth to
-  // read/write. Seeds once (guarded on commissionFormData) from the saved config
-  // if present, else sensible defaults derived from the deal/quote.
-  useEffect(() => {
-    if (!configsLoaded || commissionFormData) return;
-    if (commissionSavedConfig) {
-      setCommissionFormData(commissionSavedConfig);
-      return;
-    }
-    setCommissionFormData({
-      ...getDefaultCommissionFormData(),
-      customer: company?.name || "",
-      orderNumber: deal?.hsObjectId || "",
-      salesRepresentative: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
-      lineItems: mapQuoteLineItemsToCommission(formData?.lineItems || lineItems || []),
-      approvalAmount: formData?.retailPrice || parseFloat(deal?.amount) || 0,
-      // Seed the lease buyout so the quote-page Total Cost includes it, matching
-      // the Commission tab (Stephen Ross, 26 Aug 2026).
-      buyoutTradeUp: buyoutFromQuoteConfig(formData),
+  // Lease funding, interterritorial and the letter of intent read the lease and
+  // the agreement. Those are worked out here so they are complete even when
+  // their own tabs were never opened.
+  const blankAgreement = useMemo<ServiceAgreementFormData>(
+    () => ({
+      customerNumber: "",
+      customerNumberOverride: "",
+      meterMethod: "",
+      shipToCompany: "",
+      shipToAddress: "",
+      shipToCity: "",
+      shipToState: "",
+      shipToZip: "",
+      shipToAttn: "",
+      shipToPhone: "",
+      shipToEmail: "",
+      billToCompany: "",
+      billToAddress: "",
+      billToCity: "",
+      billToState: "",
+      billToZip: "",
+      billToAttn: "",
+      billToPhone: "",
+      billToEmail: "",
+      maintenanceType: "",
+      paperStaples: supplyDefault(resolveSupplyOptions(dealerSettings)),
+      drumToner: "",
+      serials: {},
+      locations: {},
+      effectiveDate: null,
+      contractLengthMonths: "",
+      billingPeriod: "monthly",
+      rates: {},
+    }),
+    [dealerSettings],
+  );
+  const currentAgreement = useMemo(
+    () =>
+      completeAgreement(
+        serviceAgreementFormData ?? blankAgreement,
+        {
+          company,
+          shippingContact: documentContacts.shippingContact,
+          apContact: documentContacts.apContact,
+          quote: agreementQuote,
+          units: agreementUnits(quotedItems, installationSheets),
+        },
+        !hasSavedAgreement,
+      ),
+    [serviceAgreementFormData, blankAgreement, company, documentContacts, agreementQuote, quotedItems, installationSheets, hasSavedAgreement],
+  );
+  const currentLease = useMemo<FMVLeaseFormData>(
+    () =>
+      completeLease(fmvLeaseFormData ?? emptyLease(), {
+        company, quote: quoteForDocuments, agreement: serviceAgreementFormData, items: documentItems,
+      }),
+    [fmvLeaseFormData, company, quoteForDocuments, serviceAgreementFormData, documentItems],
+  );
+  // Old machines named on the installation sheets or the letter of intent.
+  const outgoingEquipment = useMemo(() => {
+    const seen = new Set<string>();
+    const rows = [
+      ...Object.entries(installationSheets).flatMap(([sheet, c]) =>
+        (c?.removedEquipment || []).map((e, i) => ({
+          id: `inst-${sheet}-${e.id || i}`, qty: String(e.qty || 1), itemNumber: e.itemNumber || "",
+          makeModelDescription: e.makeModelDescription || "", serialNumber: e.serial || "",
+        })),
+      ),
+      ...(loiFormData?.equipment || []).map((e, i) => ({
+        id: `loi-${i}`, qty: "1", itemNumber: "", makeModelDescription: e.model || "", serialNumber: e.serial || "",
+      })),
+    ];
+    return rows.filter((row) => {
+      if (!row.makeModelDescription.trim() && !row.serialNumber.trim()) return false;
+      const key = row.serialNumber.trim().toLowerCase() || row.id;
+      return !seen.has(key) && !!seen.add(key);
     });
+  }, [installationSheets, loiFormData?.equipment]);
+
+  // Keep the commission sheet in step with the quote whether or not its tab is
+  // open; the quote page's cost summary reads the same state.
+  const quoteForCommission = useMemo(
+    () =>
+      formData ?? {
+        lineItems: documentItems.map((i) => ({ ...i, description: i.name, dealerSource: i.dealer })),
+        retailPrice: parseFloat(deal?.amount) || 0,
+      },
+    [formData, documentItems, deal?.amount],
+  );
+  useEffect(() => {
+    if (!configsLoaded) return;
+    setCommissionFormData((prev) =>
+      completeCommission(prev || getDefaultCommissionFormData(), {
+        company,
+        orderNumber: deal?.hsObjectId,
+        salesRepresentative: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
+        quote: quoteForCommission,
+        quoteBuyout: buyoutFromQuoteConfig(formData),
+      }),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configsLoaded, commissionFormData, commissionSavedConfig, company, deal, dealOwner, lineItems]);
+  }, [configsLoaded, quoteForCommission, company, deal?.hsObjectId, dealOwner]);
 
-  // Keep loiFormDataRef in sync
+  // The relocation request follows the deal; anything typed on it is kept.
   useEffect(() => {
-    loiFormDataRef.current = loiFormData;
-  }, [loiFormData]);
+    if (loading || !configsLoaded) return;
+    setRelocationFormData((prev) =>
+      completeRelocation(prev || getDefaultRelocationFormData(), {
+        company, dealOwner, shippingContact: documentContacts.shippingContact, apContact: documentContacts.apContact, items: documentItems,
+      }),
+    );
+  }, [loading, configsLoaded, company, dealOwner, documentContacts, documentItems]);
 
-  // Initialize relocation form data when HubSpot data loads
-  useEffect(() => {
-    if (loading) return;
-    // Don't reinitialize if we already have data or if we have a saved config
-    if (relocationFormData || relocationSavedConfig) return;
-
-    const defaultData = getDefaultRelocationFormData();
-
-    // Pre-populate company name
-    if (company?.name) {
-      defaultData.companyName = company.name;
-    }
-
-    // Pre-populate submitted by from deal owner
-    if (dealOwner) {
-      defaultData.submittedBy = `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim();
-    }
-
-    // Pre-populate Bill To from HubSpot company AP address (same as Service Agreement)
-    if (company) {
-      defaultData.billToAddress = company.apAddress || "";
-      const cityStZipParts = [company.apCity, company.apState, company.apZip].filter(Boolean);
-      // Format as "City, ST Zip"
-      if (cityStZipParts.length > 0) {
-        const city = company.apCity || "";
-        const state = company.apState || "";
-        const zip = company.apZip || "";
-        defaultData.billToCityStZip =
-          `${city}${city && state ? ", " : ""}${state}${(city || state) && zip ? " " : ""}${zip}`.trim();
-      }
-    }
-
-    // Pre-populate Bill To contact from labeled AP contact
-    if (labeledContacts?.apContact) {
-      const ap = labeledContacts.apContact;
-      defaultData.billToPhone = ap.phone || "";
-      defaultData.billToEmail = ap.email || "";
-    }
-
-    // Pre-populate Current Location from HubSpot company delivery address (Ship To)
-    if (company) {
-      defaultData.currentCompanyName = company.name || "";
-      defaultData.currentAddress = company.deliveryAddress || "";
-      defaultData.currentCity = company.deliveryCity || "";
-      defaultData.currentState = company.deliveryState || "";
-      defaultData.currentZip = company.deliveryZip || "";
-    }
-
-    // Pre-populate Current Location contact from labeled shipping contact
-    if (labeledContacts?.shippingContact) {
-      const sc = labeledContacts.shippingContact;
-      defaultData.currentContact = `${sc.firstName || ""} ${sc.lastName || ""}`.trim();
-      defaultData.currentPhone = sc.phone || "";
-      defaultData.currentEmail = sc.email || "";
-    }
-
-    // Pre-populate equipment from line items
-    if (lineItems && lineItems.length > 0) {
-      defaultData.equipmentItems = lineItems.slice(0, 20).map((item) => ({
-        id: item.hsObjectId || item.id || crypto.randomUUID(),
-        makeModel: item.name || item.model || item.sku || "",
-        serialNumber: item.serial || item.properties?.serial_number || "",
-        equipmentId: item.equipmentId || item.properties?.equipment_id || "",
-        networkPrint: false,
-        scan: false,
-        notes: "",
-      }));
-    }
-
-    setRelocationFormData(defaultData);
-  }, [loading, company, dealOwner, labeledContacts, lineItems, relocationFormData, relocationSavedConfig]);
   // Load dealer branding + settings (logo, address, T&C, meter methods, custom
   // docs, commission users). Extracted so it can be re-run after the in-app
   // Settings panel saves, without a full reload — it only sets state, never
@@ -805,6 +813,109 @@ function DocumentHubContent() {
     loadDealerInfo();
   }, [portalId, loadDealerInfo]);
 
+  /** Saved documents by the key they are saved under. */
+  const configurationsByKey = (configs: Record<string, any>): Record<string, unknown> => {
+    const byKey: Record<string, unknown> = {};
+    Object.entries(CONFIG_FIELDS).forEach(([type, name]) => {
+      if (["installation", "lease_funding", "custom_document"].includes(type)) {
+        Object.entries(configs[name] || {}).forEach(([part, config]) => (byKey[documentKey(type, part)] = config));
+      } else if (configs[name]) byKey[type] = configs[name];
+    });
+    return byKey;
+  };
+
+  // The same deal is often open twice: in two tabs, or by a rep and a manager.
+  // Each saves whole documents, so an old copy could undo the other's work.
+  // Coming back to this window checks for that before anything is typed.
+  const lastCheckRef = useRef(Date.now());
+  useEffect(() => {
+    const dealId = deal?.hsObjectId;
+    if (!portalId || !dealId || !configsLoaded || configsFailed) return;
+    const check = async () => {
+      if (document.visibilityState === "hidden" || Date.now() - lastCheckRef.current < 10_000) return;
+      lastCheckRef.current = Date.now();
+      const { data, error } = await supabase.functions.invoke("get-configurations-bulk", { body: { portalId, dealId } });
+      if (error || !data?.data || !autosave.isBehind(configurationsByKey(data.data))) return;
+      toast.warning("This deal was changed in another window", {
+        id: "deal-changed-elsewhere",
+        description: "Reload before you edit, so those changes are not overwritten.",
+        duration: Infinity,
+        action: { label: "Reload", onClick: () => window.location.reload() },
+      });
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [portalId, deal?.hsObjectId, configsLoaded, configsFailed]);
+
+  // Put saved documents into the live forms. Everything is filled in here, not
+  // when a tab is opened, so a document can use another one's answers without
+  // that tab having been visited first.
+  const applyConfigurations = (loaded: Record<string, any>, updatedAt?: Record<string, string>) => {
+    const configs: Record<string, any> = { ...loaded, installation: { ...(loaded.installation || {}) }, leaseFunding: { ...(loaded.leaseFunding || {}) }, customDocuments: { ...(loaded.customDocuments || {}) } };
+    const field = CONFIG_FIELDS;
+    // What the server holds, so that opening a document does not save it again.
+    Object.entries(configurationsByKey(configs)).forEach(([key, config]) => autosave.baseline(key, config));
+    // Work that never reached the server last time, for example because the
+    // window was closed while offline.
+    const recovered: Array<[string, unknown]> = [];
+    autosave.readDrafts().forEach(({ key, configuration, updatedAt: draftedAt }) => {
+      const [type, ...rest] = key.split(":");
+      const part = rest.join(":");
+      const name = field[type];
+      if (!name) return;
+      const savedAt = updatedAt?.[key];
+      if (savedAt && new Date(savedAt) > new Date(draftedAt)) {
+        autosave.dropDraft(key);
+        return;
+      }
+      if (part) configs[name][part] = configuration;
+      else configs[name] = configuration;
+      recovered.push([key, configuration]);
+    });
+
+    if (configs.quote) {
+      setSavedConfig(configs.quote);
+      setFormData(configs.quote);
+      setBranchOverride(configs.quote.branchOverrideCode || null);
+    }
+    setInstallationSheets(configs.installation);
+    setLeaseFundingSheets(configs.leaseFunding);
+    if (configs.serviceAgreement) {
+      setHasSavedAgreement(true);
+      setServiceAgreementFormData({
+        ...configs.serviceAgreement,
+        rates: configs.serviceAgreement.rates || {},
+        effectiveDate: reviveDate(configs.serviceAgreement.effectiveDate),
+      });
+    }
+    if (configs.fmvLease) setFmvLeaseFormData({ ...configs.fmvLease, firstPaymentDate: reviveDate(configs.fmvLease.firstPaymentDate) });
+    if (configs.loi) setLoiFormData(configs.loi);
+    if (configs.leaseReturn) {
+      setLeaseReturnFormData({
+        ...configs.leaseReturn,
+        leaseEndDate: reviveDate(configs.leaseReturn.leaseEndDate),
+        customerSignatureDate: reviveDate(configs.leaseReturn.customerSignatureDate),
+        dealerSignatureDate: reviveDate(configs.leaseReturn.dealerSignatureDate),
+      });
+    }
+    if (configs.interterritorial) {
+      setInterterritorialFormData({ ...configs.interterritorial, requestedInstallDate: reviveDate(configs.interterritorial.requestedInstallDate) });
+    }
+    if (configs.newCustomer) setNewCustomerFormData(configs.newCustomer);
+    if (configs.relocation) setRelocationFormData(configs.relocation);
+    if (configs.removal) setRemovalFormData(configs.removal);
+    if (configs.commission) setCommissionFormData({ ...getDefaultCommissionFormData(), ...configs.commission });
+    setCustomDocFormData(configs.customDocuments);
+
+    recovered.forEach(([key, configuration]) => autosave.schedule(key, configuration));
+    if (recovered.length > 0) toast.info("Recovered changes from your last session that had not been saved");
+  };
+
   // Load ALL saved configurations in bulk via edge function
   useEffect(() => {
     const loadAllConfigs = async () => {
@@ -822,96 +933,18 @@ function DocumentHubContent() {
         });
 
         if (error) {
+          // Opening the forms empty would let autosave replace saved work.
           console.error("Error loading configurations:", error);
+          setConfigsFailed(true);
           return;
         }
 
         if (data?.data) {
-          const configs = data.data;
-
-          // Set quote config
-          if (configs.quote) {
-            console.log("Loaded saved quote configuration");
-            const quoteConfig = configs.quote as QuoteFormData;
-            setSavedConfig(quoteConfig);
-            setBranchOverride(quoteConfig.branchOverrideCode || null);
-          }
-
-          // Set installation configs (keyed by line_item_id)
-          if (configs.installation && Object.keys(configs.installation).length > 0) {
-            console.log("Loaded saved installation configurations");
-            setInstallationSavedConfig(configs.installation as Record<string, InstallationFormData>);
-          }
-
-          // Set service agreement config
-          if (configs.serviceAgreement) {
-            console.log("Loaded saved service agreement configuration");
-            setServiceAgreementSavedConfig(configs.serviceAgreement as ServiceAgreementFormData);
-          }
-
-          // Set FMV lease config
-          if (configs.fmvLease) {
-            console.log("Loaded saved FMV lease configuration");
-            setFmvLeaseSavedConfig(configs.fmvLease as FMVLeaseFormData);
-          }
-
-          // Set lease funding configs (keyed by line_item_id)
-          if (configs.leaseFunding && Object.keys(configs.leaseFunding).length > 0) {
-            console.log("Loaded saved lease funding configurations");
-            setLeaseFundingSavedConfig(configs.leaseFunding as Record<string, LeaseFundingFormData>);
-          }
-
-          // Set lease return config
-          if (configs.leaseReturn) {
-            console.log("Loaded saved lease return configuration");
-            setLeaseReturnSavedConfig(configs.leaseReturn as LeaseReturnFormData);
-          }
-
-          // Set interterritorial config
-          if (configs.interterritorial) {
-            console.log("Loaded saved interterritorial configuration");
-            setInterterritorialSavedConfig(configs.interterritorial as InterterritorialFormData);
-          }
-
-          // Set new customer config
-          if (configs.newCustomer) {
-            console.log("Loaded saved new customer configuration");
-            setNewCustomerSavedConfig(configs.newCustomer as NewCustomerFormData);
-          }
-
-          // Set relocation config
-          if (configs.relocation) {
-            console.log("Loaded saved relocation configuration");
-            const savedRelocation = configs.relocation as RelocationFormData;
-            setRelocationSavedConfig(savedRelocation);
-            setRelocationFormData(savedRelocation);
-          }
-
-          // Set removal config
-          if (configs.removal) {
-            console.log("Loaded saved removal configuration");
-            const savedRemoval = configs.removal as RemovalFormData;
-            setRemovalSavedConfig(savedRemoval);
-            setRemovalFormData(savedRemoval);
-          }
-
-          // Set commission config
-          if (configs.commission) {
-            console.log("Loaded saved commission configuration");
-            const savedCommission = configs.commission as CommissionFormData;
-            setCommissionSavedConfig(savedCommission);
-            setCommissionFormData(savedCommission);
-          }
-
-          // Set custom document configs (keyed by custom_document_id)
-          if (configs.customDocuments && Object.keys(configs.customDocuments).length > 0) {
-            console.log("Loaded saved custom document configurations");
-            setCustomDocSavedConfig(configs.customDocuments as Record<string, Record<string, any>>);
-            setCustomDocFormData(configs.customDocuments as Record<string, Record<string, any>>);
-          }
+          applyConfigurations(data.data, data.updatedAt);
         }
       } catch (err) {
         console.error("Failed to load configurations:", err);
+        setConfigsFailed(true);
       } finally {
         setConfigsLoaded(true);
       }
@@ -937,548 +970,107 @@ function DocumentHubContent() {
     }
   }, [portalId, deal?.hsObjectId]);
 
-  // Silent auto-save function for Quote
-  const performAutoSave = useCallback(
-    async (dataToSave: QuoteFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === lastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "quote",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setLastSavedData(dataString);
-          setHasUnsavedChanges(false);
-          setSavedConfig(dataToSave);
-          console.log("Auto-saved configuration");
-        }
-      } catch (err) {
-        console.error("Auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, lastSavedData],
-  );
-
-  // Handle quote form change with auto-save debounce
-  const handleFormChange = useCallback(
-    (data: QuoteFormData) => {
-      setFormData(data);
-      setHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `quote_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore localStorage write errors
-        }
-      }
-
-      if (autoSaveTimeoutRef.current) {
-        clearTimeout(autoSaveTimeoutRef.current);
-      }
-
-      autoSaveTimeoutRef.current = setTimeout(() => {
-        performAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for installation
-  const performInstallationAutoSave = useCallback(
-    async (dataToSave: InstallationFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      const lineItemId = dataToSave.selectedLineItemId;
-
-      if (!currentPortalId || !dealId || !lineItemId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === installationLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "installation",
-            lineItemId,
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setInstallationLastSavedData(dataString);
-          setInstallationHasUnsavedChanges(false);
-          setInstallationSavedConfig((prev) => ({ ...prev, [dataToSave.selectedLineItemId]: dataToSave }));
-          console.log("Auto-saved installation configuration");
-        }
-      } catch (err) {
-        console.error("Installation auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, installationLastSavedData],
-  );
-
-  // Handle installation form change
-  const handleInstallationFormChange = useCallback(
-    (data: InstallationFormData) => {
-      setInstallationFormData(data);
-      setInstallationHasUnsavedChanges(true);
-
-      if (installationAutoSaveTimeoutRef.current) {
-        clearTimeout(installationAutoSaveTimeoutRef.current);
-      }
-
-      if (data.selectedLineItemId) {
-        installationAutoSaveTimeoutRef.current = setTimeout(() => {
-          performInstallationAutoSave(data);
-        }, AUTO_SAVE_DELAY);
-      }
-    },
-    [performInstallationAutoSave],
-  );
-
-  // Auto-save for service agreement
-  const performServiceAgreementAutoSave = useCallback(
-    async (dataToSave: ServiceAgreementFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === serviceAgreementLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "service_agreement",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setServiceAgreementLastSavedData(dataString);
-          setServiceAgreementHasUnsavedChanges(false);
-          setServiceAgreementSavedConfig(dataToSave);
-          console.log("Auto-saved service agreement configuration");
-        }
-      } catch (err) {
-        console.error("Service agreement auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, serviceAgreementLastSavedData],
-  );
-
-  // Handle service agreement form change
-  const handleServiceAgreementFormChange = useCallback(
-    (data: ServiceAgreementFormData) => {
-      setServiceAgreementFormData(data);
-      setServiceAgreementHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `service_agreement_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (serviceAgreementAutoSaveTimeoutRef.current) {
-        clearTimeout(serviceAgreementAutoSaveTimeoutRef.current);
-      }
-
-      serviceAgreementAutoSaveTimeoutRef.current = setTimeout(() => {
-        performServiceAgreementAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performServiceAgreementAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for FMV Lease
-  const performFMVLeaseAutoSave = useCallback(
-    async (dataToSave: FMVLeaseFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === fmvLeaseLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "fmv_lease",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setFmvLeaseLastSavedData(dataString);
-          setFmvLeaseHasUnsavedChanges(false);
-          setFmvLeaseSavedConfig(dataToSave);
-          console.log("Auto-saved FMV lease configuration");
-        }
-      } catch (err) {
-        console.error("FMV lease auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, fmvLeaseLastSavedData],
-  );
-
-  // Handle FMV Lease form change
-  const handleFMVLeaseFormChange = useCallback(
-    (data: FMVLeaseFormData) => {
-      setFmvLeaseFormData(data);
-      setFmvLeaseHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `fmv_lease_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (fmvLeaseAutoSaveTimeoutRef.current) {
-        clearTimeout(fmvLeaseAutoSaveTimeoutRef.current);
-      }
-
-      fmvLeaseAutoSaveTimeoutRef.current = setTimeout(() => {
-        performFMVLeaseAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performFMVLeaseAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for Lease Funding (per-line-item like Installation)
-  const performLeaseFundingAutoSave = useCallback(
-    async (dataToSave: LeaseFundingFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      const lineItemId = dataToSave.selectedLineItemId;
-
-      if (!currentPortalId || !dealId || !lineItemId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === leaseFundingLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "lease_funding",
-            lineItemId,
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setLeaseFundingLastSavedData(dataString);
-          setLeaseFundingHasUnsavedChanges(false);
-          if (lineItemId) setLeaseFundingSavedConfig((prev) => ({ ...prev, [lineItemId]: dataToSave }));
-          console.log("Auto-saved lease funding configuration");
-        }
-      } catch (err) {
-        console.error("Lease funding auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, leaseFundingLastSavedData],
-  );
-
-  // Handle lease funding form change
-  const handleLeaseFundingFormChange = useCallback(
-    (data: LeaseFundingFormData) => {
-      setLeaseFundingFormData(data);
-      setLeaseFundingHasUnsavedChanges(true);
-
-      if (leaseFundingAutoSaveTimeoutRef.current) {
-        clearTimeout(leaseFundingAutoSaveTimeoutRef.current);
-      }
-
-      if (data.selectedLineItemId) {
-        leaseFundingAutoSaveTimeoutRef.current = setTimeout(() => {
-          performLeaseFundingAutoSave(data);
-        }, AUTO_SAVE_DELAY);
-      }
-    },
-    [performLeaseFundingAutoSave],
-  );
-
-  // Auto-save for LOI
-  const performLoiAutoSave = useCallback(
-    async (dataToSave: LoiFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === loiLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "loi",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setLoiLastSavedData(dataString);
-          setLoiHasUnsavedChanges(false);
-          setLoiSavedConfig(dataToSave);
-          console.log("Auto-saved LOI configuration");
-        }
-      } catch (err) {
-        console.error("LOI auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, loiLastSavedData],
-  );
-
-  // Handle LOI form change
-  const handleLoiFormChange = useCallback(
-    (data: LoiFormData) => {
-      setLoiFormData(data);
-      setLoiHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `loi_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (loiAutoSaveTimeoutRef.current) {
-        clearTimeout(loiAutoSaveTimeoutRef.current);
-      }
-
-      loiAutoSaveTimeoutRef.current = setTimeout(() => {
-        performLoiAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performLoiAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for Lease Return
-  const performLeaseReturnAutoSave = useCallback(
-    async (dataToSave: LeaseReturnFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === leaseReturnLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "lease_return",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setLeaseReturnLastSavedData(dataString);
-          setLeaseReturnHasUnsavedChanges(false);
-          setLeaseReturnSavedConfig(dataToSave);
-          console.log("Auto-saved lease return configuration");
-        }
-      } catch (err) {
-        console.error("Lease return auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, leaseReturnLastSavedData],
-  );
-
-  // Handle lease return form change
-  const handleLeaseReturnFormChange = useCallback(
-    (data: LeaseReturnFormData) => {
-      setLeaseReturnFormData(data);
-      setLeaseReturnHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `lease_return_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (leaseReturnAutoSaveTimeoutRef.current) {
-        clearTimeout(leaseReturnAutoSaveTimeoutRef.current);
-      }
-
-      leaseReturnAutoSaveTimeoutRef.current = setTimeout(() => {
-        performLeaseReturnAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performLeaseReturnAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for Interterritorial
-  const performInterterritorialAutoSave = useCallback(
-    async (dataToSave: InterterritorialFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-
-      if (!currentPortalId || !dealId || !dataToSave) return;
-
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === interterritorialLastSavedData) return;
-
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "interterritorial",
-            configuration: dataToSave,
-          },
-        });
-
-        if (!saveError) {
-          setInterterritorialLastSavedData(dataString);
-          setInterterritorialHasUnsavedChanges(false);
-          setInterterritorialSavedConfig(dataToSave);
-          console.log("Auto-saved interterritorial configuration");
-        }
-      } catch (err) {
-        console.error("Interterritorial auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, interterritorialLastSavedData],
-  );
-
-  // Handle interterritorial form change
-  const handleInterterritorialFormChange = useCallback(
-    (data: InterterritorialFormData) => {
-      setInterterritorialFormData(data);
-      setInterterritorialHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `interterritorial_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (interterritorialAutoSaveTimeoutRef.current) {
-        clearTimeout(interterritorialAutoSaveTimeoutRef.current);
-      }
-
-      interterritorialAutoSaveTimeoutRef.current = setTimeout(() => {
-        performInterterritorialAutoSave(data);
-      }, AUTO_SAVE_DELAY);
-    },
-    [performInterterritorialAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  // Auto-save for New Customer
-  const performNewCustomerAutoSave = useCallback(
-    async (dataToSave: NewCustomerFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (!currentPortalId || !dealId || !dataToSave) return;
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === newCustomerLastSavedData) return;
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: { portalId: currentPortalId, dealId, configType: "new_customer", configuration: dataToSave },
-        });
-        if (!saveError) {
-          setNewCustomerLastSavedData(dataString);
-          setNewCustomerHasUnsavedChanges(false);
-          setNewCustomerSavedConfig(dataToSave);
-          console.log("Auto-saved new customer configuration");
-        }
-      } catch (err) {
-        console.error("New customer auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, newCustomerLastSavedData],
-  );
-
-  const handleNewCustomerFormChange = useCallback(
-    (data: NewCustomerFormData) => {
-      setNewCustomerFormData(data);
-      setNewCustomerHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `new_customer_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (newCustomerAutoSaveTimeoutRef.current) clearTimeout(newCustomerAutoSaveTimeoutRef.current);
-      newCustomerAutoSaveTimeoutRef.current = setTimeout(() => performNewCustomerAutoSave(data), AUTO_SAVE_DELAY);
-    },
-    [performNewCustomerAutoSave, portalId, deal?.hsObjectId],
-  );
+  // One handler per document: keep the live copy, queue the save.
+  const { schedule } = autosave;
+  const handleFormChange = useCallback((data: QuoteFormData) => {
+    setFormData(data);
+    schedule("quote", data);
+  }, [schedule]);
+
+  const handleInstallationFormChange = useCallback((data: InstallationFormData) => {
+    setInstallationFormData(data);
+    const id = data.selectedLineItemId;
+    if (!id) return;
+    const content = (c?: InstallationFormData) => c && JSON.stringify({ ...c, editedAt: undefined });
+    if (content(installationSheetsRef.current[id]) === content(data)) return;
+    const sheet = { ...data, editedAt: new Date().toISOString() };
+    installationSheetsRef.current = { ...installationSheetsRef.current, [id]: sheet };
+    setInstallationSheets(installationSheetsRef.current);
+    schedule(documentKey("installation", id), sheet);
+  }, [schedule]);
+
+  const handleServiceAgreementFormChange = useCallback((data: ServiceAgreementFormData) => {
+    setServiceAgreementFormData(data);
+    schedule("service_agreement", data);
+  }, [schedule]);
+
+  const handleFMVLeaseFormChange = useCallback((data: FMVLeaseFormData) => {
+    setFmvLeaseFormData(data);
+    schedule("fmv_lease", data);
+  }, [schedule]);
+
+  const handleLeaseFundingFormChange = useCallback((data: LeaseFundingFormData) => {
+    setLeaseFundingFormData(data);
+    if (!data.selectedLineItemId) return;
+    setLeaseFundingSheets((prev) => (prev[data.selectedLineItemId] === data ? prev : { ...prev, [data.selectedLineItemId]: data }));
+    schedule(documentKey("lease_funding", data.selectedLineItemId), data);
+  }, [schedule]);
+
+  const handleLoiFormChange = useCallback((data: LoiFormData) => {
+    setLoiFormData(data);
+    schedule("loi", data);
+  }, [schedule]);
+
+  const handleLeaseReturnFormChange = useCallback((data: LeaseReturnFormData) => {
+    setLeaseReturnFormData(data);
+    schedule("lease_return", data);
+  }, [schedule]);
+
+  const handleInterterritorialFormChange = useCallback((data: InterterritorialFormData) => {
+    setInterterritorialFormData(data);
+    schedule("interterritorial", data);
+  }, [schedule]);
+
+  const handleNewCustomerFormChange = useCallback((data: NewCustomerFormData) => {
+    setNewCustomerFormData(data);
+    schedule("new_customer", data);
+  }, [schedule]);
+
+  const handleRelocationFormChange = useCallback((data: RelocationFormData) => {
+    setRelocationFormData(data);
+    schedule("relocation", data);
+  }, [schedule]);
+
+  const handleRemovalFormChange = useCallback((data: RemovalFormData) => {
+    setRemovalFormData(data);
+    schedule("removal", data);
+  }, [schedule]);
+
+  const handleCommissionFormChange = useCallback((data: CommissionFormData) => {
+    setCommissionFormData(data);
+    schedule("commission", data);
+  }, [schedule]);
+
+  /** The Save button of a document. */
+  const saveDocument = async (
+    key: string,
+    payload: unknown,
+    savedMessage: string,
+    setBusy: (busy: boolean) => void,
+  ): Promise<boolean> => {
+    if (!payload) {
+      toast.error("No data to save");
+      return false;
+    }
+    if (!portalId || !deal?.hsObjectId) {
+      toast.error("Missing portal or deal information");
+      return false;
+    }
+    setBusy(true);
+    const ok = await autosave.saveNow(key, payload);
+    setBusy(false);
+    if (ok) toast.success(savedMessage);
+    else toast.error("Could not save. Your changes are kept and will be retried.");
+    return ok;
+  };
+
+  // Shown in the header on every tab: a failed save must not go unnoticed
+  // because the rep has moved on to another document.
+  const saveFailed = Object.values(autosave.status).includes("error");
+  const saveBusy = Object.values(autosave.status).some((v) => v === "saving" || v === "pending");
+
+  /** Save state shown on a document's summary card. */
+  const saveState = (type: string, part?: string) => autosave.status[documentKey(type, part)] ?? "idle";
 
   const handleNewCustomerClearAll = useCallback(() => {
     const emptyForm: NewCustomerFormData = {
@@ -1547,41 +1139,10 @@ function DocumentHubContent() {
       invoiceSecondaryEmail: "",
       paymentMethod: "",
     };
-    setNewCustomerFormData(emptyForm);
-  }, []);
+    handleNewCustomerFormChange(emptyForm);
+  }, [handleNewCustomerFormChange]);
 
-  const handleNewCustomerSave = async () => {
-    if (!newCustomerFormData) {
-      toast.error("No data to save");
-      return;
-    }
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-    setNewCustomerSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: { portalId: currentPortalId, dealId, configType: "new_customer", configuration: newCustomerFormData },
-      });
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save");
-        return;
-      }
-      setNewCustomerSavedConfig(newCustomerFormData);
-      setNewCustomerLastSavedData(JSON.stringify(newCustomerFormData));
-      setNewCustomerHasUnsavedChanges(false);
-      toast.success("New customer application saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save");
-    } finally {
-      setNewCustomerSaving(false);
-    }
-  };
+  const handleNewCustomerSave = () => saveDocument("new_customer", newCustomerFormData, "New customer application saved", setNewCustomerSaving);
 
   const handleNewCustomerGeneratePDF = async () => {
     if (!newCustomerPreviewRef.current || !newCustomerFormData) {
@@ -1619,87 +1180,7 @@ function DocumentHubContent() {
 
   const handleNewCustomerPreview = () => setShowNewCustomerPreview(true);
 
-  // Relocation auto-save
-  const performRelocationAutoSave = useCallback(
-    async (dataToSave: RelocationFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (!currentPortalId || !dealId || !dataToSave) return;
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === relocationLastSavedData) return;
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: { portalId: currentPortalId, dealId, configType: "relocation", configuration: dataToSave },
-        });
-        if (!saveError) {
-          setRelocationLastSavedData(dataString);
-          setRelocationHasUnsavedChanges(false);
-          setRelocationSavedConfig(dataToSave);
-          console.log("Auto-saved relocation configuration");
-        }
-      } catch (err) {
-        console.error("Relocation auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, relocationLastSavedData],
-  );
-
-  const handleRelocationFormChange = useCallback(
-    (data: RelocationFormData) => {
-      setRelocationFormData(data);
-      setRelocationHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `relocation_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (relocationAutoSaveTimeoutRef.current) clearTimeout(relocationAutoSaveTimeoutRef.current);
-      relocationAutoSaveTimeoutRef.current = setTimeout(() => performRelocationAutoSave(data), AUTO_SAVE_DELAY);
-    },
-    [performRelocationAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  const handleRelocationSave = async () => {
-    if (!relocationFormData) {
-      toast.error("No data to save");
-      return;
-    }
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-    setRelocationSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: { portalId: currentPortalId, dealId, configType: "relocation", configuration: relocationFormData },
-      });
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save");
-        return;
-      }
-      setRelocationSavedConfig(relocationFormData);
-      setRelocationLastSavedData(JSON.stringify(relocationFormData));
-      setRelocationHasUnsavedChanges(false);
-      toast.success("Relocation request saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save");
-    } finally {
-      setRelocationSaving(false);
-    }
-  };
+  const handleRelocationSave = () => saveDocument("relocation", relocationFormData, "Relocation request saved", setRelocationSaving);
 
   const handleRelocationGeneratePDF = async () => {
     if (!relocationPreviewRef.current || !relocationFormData) {
@@ -1724,87 +1205,7 @@ function DocumentHubContent() {
 
   const handleRelocationPreview = () => setShowRelocationPreview(true);
 
-  // Removal auto-save
-  const performRemovalAutoSave = useCallback(
-    async (dataToSave: RemovalFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (!currentPortalId || !dealId || !dataToSave) return;
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === removalLastSavedData) return;
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: { portalId: currentPortalId, dealId, configType: "removal", configuration: dataToSave },
-        });
-        if (!saveError) {
-          setRemovalLastSavedData(dataString);
-          setRemovalHasUnsavedChanges(false);
-          setRemovalSavedConfig(dataToSave);
-          console.log("Auto-saved removal configuration");
-        }
-      } catch (err) {
-        console.error("Removal auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, removalLastSavedData],
-  );
-
-  const handleRemovalFormChange = useCallback(
-    (data: RemovalFormData) => {
-      setRemovalFormData(data);
-      setRemovalHasUnsavedChanges(true);
-
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `removal_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (removalAutoSaveTimeoutRef.current) clearTimeout(removalAutoSaveTimeoutRef.current);
-      removalAutoSaveTimeoutRef.current = setTimeout(() => performRemovalAutoSave(data), AUTO_SAVE_DELAY);
-    },
-    [performRemovalAutoSave, portalId, deal?.hsObjectId],
-  );
-
-  const handleRemovalSave = async () => {
-    if (!removalFormData) {
-      toast.error("No data to save");
-      return;
-    }
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-    setRemovalSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: { portalId: currentPortalId, dealId, configType: "removal", configuration: removalFormData },
-      });
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save");
-        return;
-      }
-      setRemovalSavedConfig(removalFormData);
-      setRemovalLastSavedData(JSON.stringify(removalFormData));
-      setRemovalHasUnsavedChanges(false);
-      toast.success("Removal form saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save");
-    } finally {
-      setRemovalSaving(false);
-    }
-  };
+  const handleRemovalSave = () => saveDocument("removal", removalFormData, "Removal form saved", setRemovalSaving);
 
   const handleRemovalGeneratePDF = async () => {
     if (!removalPreviewRef.current || !removalFormData) {
@@ -1829,53 +1230,6 @@ function DocumentHubContent() {
 
   const handleRemovalPreview = () => setShowRemovalPreview(true);
 
-  // Commission auto-save
-  const performCommissionAutoSave = useCallback(
-    async (dataToSave: CommissionFormData) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (!currentPortalId || !dealId || !dataToSave) return;
-      const dataString = JSON.stringify(dataToSave);
-      if (dataString === commissionLastSavedData) return;
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: { portalId: currentPortalId, dealId, configType: "commission", configuration: dataToSave },
-        });
-        if (!saveError) {
-          setCommissionLastSavedData(dataString);
-          setCommissionHasUnsavedChanges(false);
-          setCommissionSavedConfig(dataToSave);
-          console.log("Auto-saved commission configuration");
-        }
-      } catch (err) {
-        console.error("Commission auto-save error:", err);
-      }
-    },
-    [portalId, deal?.hsObjectId, commissionLastSavedData],
-  );
-
-  const handleCommissionFormChange = useCallback(
-    (data: CommissionFormData) => {
-      setCommissionFormData(data);
-      setCommissionHasUnsavedChanges(true);
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      if (currentPortalId && dealId) {
-        try {
-          localStorage.setItem(
-            `commission_backup_${currentPortalId}_${dealId}`,
-            JSON.stringify({ configuration: data, updatedAt: new Date().toISOString() }),
-          );
-        } catch {
-          /* ignore */
-        }
-      }
-      if (commissionAutoSaveTimeoutRef.current) clearTimeout(commissionAutoSaveTimeoutRef.current);
-      commissionAutoSaveTimeoutRef.current = setTimeout(() => performCommissionAutoSave(data), AUTO_SAVE_DELAY);
-    },
-    [performCommissionAutoSave, portalId, deal?.hsObjectId],
-  );
-
   // Write a single Additional Cost field from the Quote page into the shared
   // commission state (same path as the Commission tab, so autosave fires and
   // both views stay consistent).
@@ -1884,38 +1238,7 @@ function DocumentHubContent() {
     handleCommissionFormChange({ ...base, [field]: value });
   };
 
-  const handleCommissionSave = async () => {
-    if (!commissionFormData) {
-      toast.error("No data to save");
-      return;
-    }
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-    setCommissionSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: { portalId: currentPortalId, dealId, configType: "commission", configuration: commissionFormData },
-      });
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save");
-        return;
-      }
-      setCommissionSavedConfig(commissionFormData);
-      setCommissionLastSavedData(JSON.stringify(commissionFormData));
-      setCommissionHasUnsavedChanges(false);
-      toast.success("Commission worksheet saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save");
-    } finally {
-      setCommissionSaving(false);
-    }
-  };
+  const handleCommissionSave = () => saveDocument("commission", commissionFormData, "Commission worksheet saved", setCommissionSaving);
 
   // Stamp the deal when a commission document is generated.
   //
@@ -1977,38 +1300,7 @@ function DocumentHubContent() {
   const handleCommissionPreview = () => setShowCommissionPreview(true);
 
   // LOI handlers
-  const handleLoiSave = async () => {
-    if (!loiFormData) {
-      toast.error("No data to save");
-      return;
-    }
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-    setLoiSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: { portalId: currentPortalId, dealId, configType: "loi", configuration: loiFormData },
-      });
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save");
-        return;
-      }
-      setLoiSavedConfig(loiFormData);
-      setLoiLastSavedData(JSON.stringify(loiFormData));
-      setLoiHasUnsavedChanges(false);
-      toast.success("Letter of Intent saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save");
-    } finally {
-      setLoiSaving(false);
-    }
-  };
+  const handleLoiSave = () => saveDocument("loi", loiFormData, "Letter of Intent saved", setLoiSaving);
 
   const handleLoiGeneratePDF = async () => {
     if (!loiPreviewRef.current || !loiFormData) {
@@ -2045,277 +1337,6 @@ function DocumentHubContent() {
 
   const handleLoiPreview = () => setShowLoiPreview(true);
 
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (
-        (hasUnsavedChanges && formDataRef.current) ||
-        (installationHasUnsavedChanges && installationFormDataRef.current) ||
-        (serviceAgreementHasUnsavedChanges && serviceAgreementFormDataRef.current) ||
-        (fmvLeaseHasUnsavedChanges && fmvLeaseFormDataRef.current) ||
-        (leaseFundingHasUnsavedChanges && leaseFundingFormDataRef.current) ||
-        (loiHasUnsavedChanges && loiFormDataRef.current) ||
-        (leaseReturnHasUnsavedChanges && leaseReturnFormDataRef.current) ||
-        (interterritorialHasUnsavedChanges && interterritorialFormDataRef.current) ||
-        (relocationHasUnsavedChanges && relocationFormDataRef.current) ||
-        (removalHasUnsavedChanges && removalFormDataRef.current) ||
-        (commissionHasUnsavedChanges && commissionFormDataRef.current)
-      ) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        if (hasUnsavedChanges && formDataRef.current) {
-          performAutoSave(formDataRef.current);
-        }
-        if (installationHasUnsavedChanges && installationFormDataRef.current) {
-          performInstallationAutoSave(installationFormDataRef.current);
-        }
-        if (serviceAgreementHasUnsavedChanges && serviceAgreementFormDataRef.current) {
-          performServiceAgreementAutoSave(serviceAgreementFormDataRef.current);
-        }
-        if (fmvLeaseHasUnsavedChanges && fmvLeaseFormDataRef.current) {
-          performFMVLeaseAutoSave(fmvLeaseFormDataRef.current);
-        }
-        if (leaseFundingHasUnsavedChanges && leaseFundingFormDataRef.current) {
-          performLeaseFundingAutoSave(leaseFundingFormDataRef.current);
-        }
-        if (loiHasUnsavedChanges && loiFormDataRef.current) {
-          performLoiAutoSave(loiFormDataRef.current);
-        }
-        if (leaseReturnHasUnsavedChanges && leaseReturnFormDataRef.current) {
-          performLeaseReturnAutoSave(leaseReturnFormDataRef.current);
-        }
-        if (interterritorialHasUnsavedChanges && interterritorialFormDataRef.current) {
-          performInterterritorialAutoSave(interterritorialFormDataRef.current);
-        }
-        if (relocationHasUnsavedChanges && relocationFormDataRef.current) {
-          performRelocationAutoSave(relocationFormDataRef.current);
-        }
-        if (removalHasUnsavedChanges && removalFormDataRef.current) {
-          performRemovalAutoSave(removalFormDataRef.current);
-        }
-        if (commissionHasUnsavedChanges && commissionFormDataRef.current) {
-          performCommissionAutoSave(commissionFormDataRef.current);
-        }
-      }
-    };
-
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    return () => {
-      window.removeEventListener("beforeunload", handleBeforeUnload);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-
-      if (autoSaveTimeoutRef.current) {
-        clearTimeout(autoSaveTimeoutRef.current);
-      }
-      if (installationAutoSaveTimeoutRef.current) {
-        clearTimeout(installationAutoSaveTimeoutRef.current);
-      }
-      if (serviceAgreementAutoSaveTimeoutRef.current) {
-        clearTimeout(serviceAgreementAutoSaveTimeoutRef.current);
-      }
-      if (fmvLeaseAutoSaveTimeoutRef.current) {
-        clearTimeout(fmvLeaseAutoSaveTimeoutRef.current);
-      }
-      if (leaseFundingAutoSaveTimeoutRef.current) {
-        clearTimeout(leaseFundingAutoSaveTimeoutRef.current);
-      }
-      if (loiAutoSaveTimeoutRef.current) {
-        clearTimeout(loiAutoSaveTimeoutRef.current);
-      }
-      if (leaseReturnAutoSaveTimeoutRef.current) {
-        clearTimeout(leaseReturnAutoSaveTimeoutRef.current);
-      }
-      if (interterritorialAutoSaveTimeoutRef.current) {
-        clearTimeout(interterritorialAutoSaveTimeoutRef.current);
-      }
-      if (relocationAutoSaveTimeoutRef.current) {
-        clearTimeout(relocationAutoSaveTimeoutRef.current);
-      }
-      if (removalAutoSaveTimeoutRef.current) {
-        clearTimeout(removalAutoSaveTimeoutRef.current);
-      }
-      if (commissionAutoSaveTimeoutRef.current) {
-        clearTimeout(commissionAutoSaveTimeoutRef.current);
-      }
-    };
-  }, [
-    hasUnsavedChanges,
-    installationHasUnsavedChanges,
-    serviceAgreementHasUnsavedChanges,
-    fmvLeaseHasUnsavedChanges,
-    leaseFundingHasUnsavedChanges,
-    loiHasUnsavedChanges,
-    leaseReturnHasUnsavedChanges,
-    interterritorialHasUnsavedChanges,
-    relocationHasUnsavedChanges,
-    removalHasUnsavedChanges,
-    commissionHasUnsavedChanges,
-    performAutoSave,
-    performInstallationAutoSave,
-    performServiceAgreementAutoSave,
-    performFMVLeaseAutoSave,
-    performLeaseFundingAutoSave,
-    performLoiAutoSave,
-    performLeaseReturnAutoSave,
-    performInterterritorialAutoSave,
-    performRelocationAutoSave,
-    performRemovalAutoSave,
-    performCommissionAutoSave,
-  ]);
-
-  // Recover from localStorage backups (portal+deal scoped; prevents cross-tenant leakage)
-  useEffect(() => {
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-    if (!currentPortalId || !dealId) return;
-
-    // Clean up stale backups older than 24 hours (from any portal/deal)
-    try {
-      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.includes("_backup_")) {
-          try {
-            const raw = localStorage.getItem(key);
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (parsed?.updatedAt) {
-                const updatedAt = new Date(parsed.updatedAt).getTime();
-                if (updatedAt < cutoff) {
-                  keysToRemove.push(key);
-                }
-              }
-            }
-          } catch {
-            /* skip unparseable entries */
-          }
-        }
-      }
-      keysToRemove.forEach((key) => localStorage.removeItem(key));
-      if (keysToRemove.length > 0) {
-        console.log(`Cleaned up ${keysToRemove.length} stale backup keys`);
-      }
-    } catch {
-      /* ignore cleanup errors */
-    }
-
-    const readBackup = <T,>(key: string): T | null => {
-      const raw = localStorage.getItem(key);
-      if (!raw) return null;
-      try {
-        const parsed = JSON.parse(raw);
-        return (parsed?.configuration ?? null) as T | null;
-      } catch {
-        return null;
-      }
-    };
-
-    const quoteBackup = readBackup<QuoteFormData>(`quote_backup_${currentPortalId}_${dealId}`);
-    if (quoteBackup && !savedConfig) {
-      setSavedConfig(quoteBackup);
-      if (!formDataRef.current) setFormData(quoteBackup);
-      setHasUnsavedChanges(true);
-      localStorage.removeItem(`quote_backup_${currentPortalId}_${dealId}`);
-      localStorage.removeItem(`quote_backup_${dealId}`); // legacy cleanup
-    }
-
-    const serviceAgreementBackup = readBackup<ServiceAgreementFormData>(
-      `service_agreement_backup_${currentPortalId}_${dealId}`,
-    );
-    if (serviceAgreementBackup && !serviceAgreementSavedConfig) {
-      setServiceAgreementSavedConfig(serviceAgreementBackup);
-      if (!serviceAgreementFormDataRef.current) setServiceAgreementFormData(serviceAgreementBackup);
-      setServiceAgreementHasUnsavedChanges(true);
-      localStorage.removeItem(`service_agreement_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const fmvLeaseBackup = readBackup<FMVLeaseFormData>(`fmv_lease_backup_${currentPortalId}_${dealId}`);
-    if (fmvLeaseBackup && !fmvLeaseSavedConfig) {
-      setFmvLeaseSavedConfig(fmvLeaseBackup);
-      if (!fmvLeaseFormDataRef.current) setFmvLeaseFormData(fmvLeaseBackup);
-      setFmvLeaseHasUnsavedChanges(true);
-      localStorage.removeItem(`fmv_lease_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const loiBackup = readBackup<LoiFormData>(`loi_backup_${currentPortalId}_${dealId}`);
-    if (loiBackup && !loiSavedConfig) {
-      setLoiSavedConfig(loiBackup);
-      if (!loiFormDataRef.current) setLoiFormData(loiBackup);
-      setLoiHasUnsavedChanges(true);
-      localStorage.removeItem(`loi_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const leaseReturnBackup = readBackup<LeaseReturnFormData>(`lease_return_backup_${currentPortalId}_${dealId}`);
-    if (leaseReturnBackup && !leaseReturnSavedConfig) {
-      setLeaseReturnSavedConfig(leaseReturnBackup);
-      if (!leaseReturnFormDataRef.current) setLeaseReturnFormData(leaseReturnBackup);
-      setLeaseReturnHasUnsavedChanges(true);
-      localStorage.removeItem(`lease_return_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const interterritorialBackup = readBackup<InterterritorialFormData>(
-      `interterritorial_backup_${currentPortalId}_${dealId}`,
-    );
-    if (interterritorialBackup && !interterritorialSavedConfig) {
-      setInterterritorialSavedConfig(interterritorialBackup);
-      if (!interterritorialFormDataRef.current) setInterterritorialFormData(interterritorialBackup);
-      setInterterritorialHasUnsavedChanges(true);
-      localStorage.removeItem(`interterritorial_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const newCustomerBackup = readBackup<NewCustomerFormData>(`new_customer_backup_${currentPortalId}_${dealId}`);
-    if (newCustomerBackup && !newCustomerSavedConfig) {
-      setNewCustomerSavedConfig(newCustomerBackup);
-      if (!newCustomerFormDataRef.current) setNewCustomerFormData(newCustomerBackup);
-      setNewCustomerHasUnsavedChanges(true);
-      localStorage.removeItem(`new_customer_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const relocationBackup = readBackup<RelocationFormData>(`relocation_backup_${currentPortalId}_${dealId}`);
-    if (relocationBackup && !relocationSavedConfig) {
-      setRelocationSavedConfig(relocationBackup);
-      if (!relocationFormDataRef.current) setRelocationFormData(relocationBackup);
-      setRelocationHasUnsavedChanges(true);
-      localStorage.removeItem(`relocation_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const removalBackup = readBackup<RemovalFormData>(`removal_backup_${currentPortalId}_${dealId}`);
-    if (removalBackup && !removalSavedConfig) {
-      setRemovalSavedConfig(removalBackup);
-      if (!removalFormDataRef.current) setRemovalFormData(removalBackup);
-      setRemovalHasUnsavedChanges(true);
-      localStorage.removeItem(`removal_backup_${currentPortalId}_${dealId}`);
-    }
-
-    const commissionBackup = readBackup<CommissionFormData>(`commission_backup_${currentPortalId}_${dealId}`);
-    if (commissionBackup && !commissionSavedConfig) {
-      setCommissionSavedConfig(commissionBackup);
-      if (!commissionFormDataRef.current) setCommissionFormData(commissionBackup);
-      setCommissionHasUnsavedChanges(true);
-      localStorage.removeItem(`commission_backup_${currentPortalId}_${dealId}`);
-    }
-  }, [
-    portalId,
-    deal?.hsObjectId,
-    savedConfig,
-    serviceAgreementSavedConfig,
-    fmvLeaseSavedConfig,
-    loiSavedConfig,
-    leaseReturnSavedConfig,
-    interterritorialSavedConfig,
-    newCustomerSavedConfig,
-    relocationSavedConfig,
-    removalSavedConfig,
-    commissionSavedConfig,
-  ]);
-
   const handleSave = async () => {
     if (!formData) {
       toast.error("No data to save");
@@ -2331,29 +1352,13 @@ function DocumentHubContent() {
     }
 
     setSaving(true);
+    let hubspotOk = true;
     try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "quote",
-          configuration: formData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save configuration");
+      if (!(await autosave.saveNow("quote", formData))) {
+        toast.error("Could not save. Your changes are kept and will be retried.");
         return;
       }
-
-      // Update savedConfig so tab switches preserve data
       setSavedConfig(formData);
-      setLastSavedData(JSON.stringify(formData));
-      setHasUnsavedChanges(false);
-      // Clear both portal-scoped and legacy backup keys
-      localStorage.removeItem(`quote_backup_${currentPortalId}_${dealId}`);
-      localStorage.removeItem(`quote_backup_${dealId}`);
 
       // Sync line items to HubSpot (replace all).
       // Deal anchors only: HubSpot line items can't associate with projects.
@@ -2363,8 +1368,9 @@ function DocumentHubContent() {
         const manualItems = formData.lineItems.filter(
           (item) => item.id.startsWith("new-") && (item.model || item.description) && !(item as any).hs_product_id,
         );
+        const updatedLineItems = [...formData.lineItems];
         if (manualItems.length > 0) {
-          const updatedLineItems = [...formData.lineItems];
+          const productIds: Record<string, string> = {};
           for (const item of manualItems) {
             try {
               const { data: productData } = await supabase.functions.invoke("hubspot-create-product", {
@@ -2385,13 +1391,15 @@ function DocumentHubContent() {
                 if (idx >= 0) {
                   updatedLineItems[idx] = { ...updatedLineItems[idx], hs_product_id: productData.productId } as any;
                 }
+                productIds[item.id] = productData.productId;
               }
             } catch (err) {
               console.error("Failed to create product in HubSpot for:", item.model, err);
             }
           }
-          // Update formData with new hs_product_ids
-          setFormData((prev) => ({ ...prev, lineItems: updatedLineItems }));
+          // Hand the ids to the quote form. Without this the next save would
+          // create the same products in HubSpot again.
+          setQuotePatch((prev) => ({ rev: (prev?.rev ?? 0) + 1, productIds }));
         }
 
         try {
@@ -2399,7 +1407,8 @@ function DocumentHubContent() {
             body: {
               portalId: currentPortalId,
               dealId: dealId,
-              lineItems: formData.lineItems.map((item) => ({
+              // Rows added but never filled in are not products.
+              lineItems: updatedLineItems.filter((item) => item.model || item.description).map((item) => ({
                 hs_product_id: (item as any).hs_product_id || undefined,
                 model: item.model,
                 description: item.description,
@@ -2416,9 +1425,11 @@ function DocumentHubContent() {
 
           if (syncError) {
             console.error("Line item sync error:", syncError);
+            hubspotOk = false;
           }
         } catch (syncErr) {
           console.error("Line item sync error:", syncErr);
+          hubspotOk = false;
         }
       }
 
@@ -2445,15 +1456,19 @@ function DocumentHubContent() {
 
           if (hubspotError) {
             console.error("HubSpot deal update error:", hubspotError);
+            hubspotOk = false;
           }
         } catch (hsErr) {
           console.error("HubSpot sync error:", hsErr);
+          hubspotOk = false;
         }
       }
 
       // Stamp last-app-activity on save. Isolated from the write above and
       // non-blocking, so a missing property can never fail the save.
       pushLastAppActivity();
+      if (hubspotOk) toast.success(`${docLabel("quote")} saved`);
+      else toast.warning(`${docLabel("quote")} saved, but HubSpot could not be updated. Save again to retry.`);
     } catch (err) {
       console.error("Save error:", err);
       toast.error("Failed to save configuration");
@@ -2462,81 +1477,13 @@ function DocumentHubContent() {
     }
   };
 
-  const handleInstallationLineItemSwitch = async (newLineItemId: string, currentFormData: InstallationFormData) => {
-    // Save the current line item's data before switching
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (currentPortalId && dealId && currentFormData.selectedLineItemId) {
-      try {
-        await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "installation",
-            lineItemId: currentFormData.selectedLineItemId,
-            configuration: currentFormData,
-          },
-        });
-
-        // Update saved config cache
-        setInstallationSavedConfig((prev) => ({
-          ...prev,
-          [currentFormData.selectedLineItemId]: currentFormData,
-        }));
-      } catch (err) {
-        console.error("Auto-save on switch error:", err);
-      }
-    }
-  };
-
-  const handleInstallationSave = async () => {
-    if (!installationFormData || !installationFormData.selectedLineItemId) {
-      toast.error("Please select a hardware item first");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setInstallationSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "installation",
-          lineItemId: installationFormData.selectedLineItemId,
-          configuration: installationFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save installation configuration");
-        return;
-      }
-
-      // Update saved config cache so tab switches preserve data
-      setInstallationSavedConfig((prev) => ({
-        ...prev,
-        [installationFormData.selectedLineItemId]: installationFormData,
-      }));
-      setInstallationLastSavedData(JSON.stringify(installationFormData));
-      setInstallationHasUnsavedChanges(false);
-      toast.success("Installation configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save installation configuration");
-    } finally {
-      setInstallationSaving(false);
-    }
-  };
+  const handleInstallationSave = () =>
+    saveDocument(
+      documentKey("installation", installationFormData?.selectedLineItemId),
+      installationFormData?.selectedLineItemId ? installationFormData : null,
+      "Installation sheet saved",
+      setInstallationSaving,
+    );
 
   // Which engine serves each document type in this portal. A type with no
   // stored mode resolves to native, so an unreachable endpoint keeps serving
@@ -2684,7 +1631,7 @@ function DocumentHubContent() {
     // QuoteIQ's lease writeback and the deal's line items, for the documents
     // that show lease terms and equipment.
     quoteiq: deal?.quoteiq ?? null,
-    lineItems: formData?.lineItems ?? [],
+    lineItems: quoteForDocuments?.lineItems ?? [],
   });
 
   /** Save the bytes to the rep's machine. Identical for both engines. */
@@ -2791,71 +1738,48 @@ function DocumentHubContent() {
     const pxPerInch = canvas.width / pageWidthIn;
     const usableHeightPx = Math.floor(pxPerInch * usableHeightIn);
 
-    // Total content height in inches
-    const contentHeightIn = canvas.height / pxPerInch;
-
     const pdf = new jsPDF({
       orientation: "portrait",
       unit: "in",
       format: "letter",
     });
 
-    // Keep-together ranges in canvas px
-    const keepRanges = keepTogetherCssRanges
-      .map((r) => ({ top: r.top * cssToCanvas, bottom: r.bottom * cssToCanvas }))
-      .sort((a, b) => a.top - b.top);
+    const pixels = canvas.getContext("2d")?.getImageData(0, 0, canvas.width, canvas.height);
+    const rows = pixels ? inkRows(pixels.data, canvas.width, canvas.height) : null;
+    // A document a few lines too long is printed slightly smaller rather than
+    // sending its signatures to a page of their own.
+    const { start, fit } = rows ? fitOnePage(rows, usableHeightPx, Math.round(pxPerInch * 0.1)) : { start: 0, fit: 1 };
+    const pages = rows
+      ? planPages(
+          rows.subarray(start),
+          usableHeightPx * fit,
+          keepTogetherCssRanges
+            .map((r) => ({ top: r.top * cssToCanvas - start, bottom: r.bottom * cssToCanvas - start }))
+            .sort((x, y) => x.top - y.top),
+        ).map((span) => ({ top: span.top + start, bottom: span.bottom + start }))
+      : [{ top: 0, bottom: canvas.height }];
 
-    // Given a tentative page-end boundary (canvas px), pull it earlier if it would split
-    // a keep-together block that is small enough to fit on a single page on its own.
-    const adjustBoundary = (start: number, tentativeEnd: number): number => {
-      for (const range of keepRanges) {
-        const fitsOnePage = range.bottom - range.top <= usableHeightPx;
-        const straddles = range.top < tentativeEnd && range.bottom > tentativeEnd;
-        // Only break before the block if some of it already started on this page
-        if (fitsOnePage && straddles && range.top > start) {
-          return Math.floor(range.top);
-        }
-      }
-      return tentativeEnd;
-    };
-
-    if (contentHeightIn <= usableHeightIn && keepRanges.length === 0) {
-      // Single page - render at actual height (no stretch), within the top margin
-      const imgData = canvas.toDataURL("image/jpeg", 0.9);
-      pdf.addImage(imgData, "JPEG", 0, marginTopIn, pageWidthIn, contentHeightIn);
-    } else {
-      // Multi-page: slice at page boundaries (variable, to honor keep-together blocks)
-      let sourceY = 0;
-      let safety = 0;
-      while (sourceY < canvas.height && safety < 200) {
-        safety++;
-        let tentativeEnd = Math.min(sourceY + usableHeightPx, canvas.height);
-        if (tentativeEnd < canvas.height) {
-          tentativeEnd = adjustBoundary(sourceY, tentativeEnd);
-        }
-        const sourceH = tentativeEnd - sourceY;
-        if (sourceH <= 0) break;
-        const destH = sourceH / pxPerInch; // Actual height in inches (no stretch)
-
-        if (sourceY > 0) pdf.addPage();
-
-        const pageCanvas = document.createElement("canvas");
-        pageCanvas.width = canvas.width;
-        pageCanvas.height = sourceH;
-
-        const ctx = pageCanvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, canvas.width, sourceH);
-          ctx.drawImage(canvas, 0, sourceY, canvas.width, sourceH, 0, 0, canvas.width, sourceH);
-        }
-
-        const pageImgData = pageCanvas.toDataURL("image/jpeg", 0.9);
-        pdf.addImage(pageImgData, "JPEG", 0, marginTopIn, pageWidthIn, destH);
-
-        sourceY = tentativeEnd;
-      }
-    }
+    pages.forEach(({ top, bottom }, index) => {
+      if (index > 0) pdf.addPage();
+      const height = bottom - top;
+      const pageCanvas = document.createElement("canvas");
+      pageCanvas.width = canvas.width;
+      pageCanvas.height = height;
+      const ctx = pageCanvas.getContext("2d");
+      if (!ctx) return;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, height);
+      ctx.drawImage(canvas, 0, top, canvas.width, height, 0, 0, canvas.width, height);
+      const width = pageWidthIn / fit;
+      pdf.addImage(
+        pageCanvas.toDataURL("image/jpeg", 0.92),
+        "JPEG",
+        (pageWidthIn - width) / 2,
+        marginTopIn,
+        width,
+        height / pxPerInch / fit,
+      );
+    });
 
     // Page numbering (Task 12): "Page X of Y" in the bottom margin, multi-page only.
     const pageCount = pdf.getNumberOfPages();
@@ -2891,11 +1815,7 @@ function DocumentHubContent() {
         // in sync with the canonical versioning number so the app badge, the
         // on-screen preview, and the generated PDF never diverge.
         if (data.currentQuoteNumber) {
-          setFormData((prev) =>
-            prev && prev.quoteNumber !== data.currentQuoteNumber
-              ? { ...prev, quoteNumber: data.currentQuoteNumber }
-              : prev,
-          );
+          applyQuoteNumber(data.currentQuoteNumber);
         }
       }
     } catch (err) {
@@ -2931,6 +1851,19 @@ function DocumentHubContent() {
     return null;
   };
 
+  /** Replace the whole quote, in the open form as well as here. */
+  const replaceQuote = (config: QuoteFormData) => {
+    setSavedConfig(config);
+    handleFormChange(config);
+    setQuoteReplacement((prev) => ({ rev: (prev?.rev ?? 0) + 1, config }));
+  };
+
+  /** Set the quote number, in the open form as well as here. */
+  const applyQuoteNumber = (quoteNumber: string) => {
+    setFormData((prev) => (prev && prev.quoteNumber !== quoteNumber ? { ...prev, quoteNumber } : prev));
+    setQuotePatch((prev) => ({ rev: (prev?.rev ?? 0) + 1, quoteNumber }));
+  };
+
   const restoreQuoteVersion = async (versionId: string) => {
     const currentPortalId = portalId;
     const currentDealId = deal?.hsObjectId;
@@ -2953,11 +1886,9 @@ function DocumentHubContent() {
         // app badge (which reads currentQuoteNumber).
         const canonicalNumber = data.quoteNumber || data.configuration.quoteNumber;
         const restoredConfig = { ...data.configuration, quoteNumber: canonicalNumber };
-        setSavedConfig(restoredConfig);
-        setFormData(restoredConfig);
+        replaceQuote(restoredConfig);
         setCurrentQuoteNumber(canonicalNumber);
         setCurrentVersionId(versionId);
-        setHasUnsavedChanges(false);
         toast.success(`Restored ${canonicalNumber}`);
       }
     } catch (err) {
@@ -3088,11 +2019,9 @@ function DocumentHubContent() {
         // AFTER the template load persist, and version restore (restoreQuoteVersion)
         // uses its own path and is unaffected.
         const merged = { ...data.configuration, ...customerFields, paymentOverrides: {} };
-        // Set both formData AND savedConfig so QuoteForm's initialization
-        // useEffect treats the template as the saved state (won't overwrite with HubSpot data)
-        setFormData(merged);
-        setSavedConfig(merged);
-        setHasUnsavedChanges(true);
+        // The customer block above is this deal's own, so its record of where
+        // those values came from must be too.
+        replaceQuote({ ...merged, sources: formData?.sources } as QuoteFormData);
         setShowTemplateDialog(false);
         toast.success(`Loaded template "${data.template.name}"`);
       }
@@ -3189,11 +2118,9 @@ function DocumentHubContent() {
     // quote whose costs exceed the deal margin. Uses the same shared commission
     // math the Quote page's summary shows.
     if (commissionFormData) {
-      const totals = computeCommissionTotals({
-        ...commissionFormData,
-        lineItems: mapQuoteLineItemsToCommission(formData.lineItems || []),
-        approvalAmount: formData.retailPrice || commissionFormData.approvalAmount || 0,
-      });
+      const totals = computeCommissionTotals(
+        syncCommissionWithQuote(commissionFormData, formData, buyoutFromQuoteConfig(formData)),
+      );
       if (totals.isNegativeCommission) {
         const proceed = await confirm({
           title: "Commission is negative",
@@ -3207,20 +2134,18 @@ function DocumentHubContent() {
 
     setGenerating(true);
     try {
-      // Persist-before-generate: flush any pending debounced autosave so the
-      // generated document/version can never capture a stale edit (P1-1).
-      if (autoSaveTimeoutRef.current) {
-        clearTimeout(autoSaveTimeoutRef.current);
-        autoSaveTimeoutRef.current = null;
+      // Save first, so the generated document and its version can never capture
+      // a stale edit (P1-1).
+      if (!(await autosave.saveNow("quote", formData))) {
+        toast.error("The quote could not be saved, so no PDF was made. Check your connection and try again.");
+        return;
       }
-      await performAutoSave(formData);
 
       // Save a new version and get the new quote number
       const newQuoteNumber = await saveQuoteVersion(formData);
       if (newQuoteNumber && formData.quoteNumber !== newQuoteNumber) {
         // Update React state for UI (app badge + on-screen preview)
-        const updatedFormData = { ...formData, quoteNumber: newQuoteNumber };
-        setFormData(updatedFormData);
+        applyQuoteNumber(newQuoteNumber);
         setCurrentQuoteNumber(newQuoteNumber);
         // Also directly set the DOM text to avoid any React timing issues at
         // capture time. Patch ALL tagged occurrences, not just the first, so
@@ -3436,48 +2361,7 @@ function DocumentHubContent() {
   };
 
   // Service Agreement handlers
-  const handleServiceAgreementSave = async () => {
-    if (!serviceAgreementFormData) {
-      toast.error("No data to save");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setServiceAgreementSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "service_agreement",
-          configuration: serviceAgreementFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save service agreement configuration");
-        return;
-      }
-
-      setServiceAgreementLastSavedData(JSON.stringify(serviceAgreementFormData));
-      setServiceAgreementHasUnsavedChanges(false);
-      setServiceAgreementSavedConfig(serviceAgreementFormData);
-      toast.success("Service agreement configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save service agreement configuration");
-    } finally {
-      setServiceAgreementSaving(false);
-    }
-  };
+  const handleServiceAgreementSave = () => saveDocument("service_agreement", serviceAgreementFormData, "Service agreement saved", setServiceAgreementSaving);
 
   const handleServiceAgreementGeneratePDF = async () => {
     if (!serviceAgreementPreviewRef.current || !serviceAgreementFormData) {
@@ -3507,7 +2391,7 @@ function DocumentHubContent() {
               : (documentTerms.service_agreement?.trim() || null),
           ),
           {
-            quoteRates: formData ?? null,
+            quoteRates: quoteForDocuments ?? null,
             crmLines: lineItems ?? null,
             equipmentLocationDefault,
           },
@@ -3531,48 +2415,7 @@ function DocumentHubContent() {
   };
 
   // FMV Lease handlers
-  const handleFMVLeaseSave = async () => {
-    if (!fmvLeaseFormData) {
-      toast.error("No data to save");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setFmvLeaseSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "fmv_lease",
-          configuration: fmvLeaseFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save FMV lease configuration");
-        return;
-      }
-
-      setFmvLeaseLastSavedData(JSON.stringify(fmvLeaseFormData));
-      setFmvLeaseHasUnsavedChanges(false);
-      setFmvLeaseSavedConfig(fmvLeaseFormData);
-      toast.success("FMV lease configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save FMV lease configuration");
-    } finally {
-      setFmvLeaseSaving(false);
-    }
-  };
+  const handleFMVLeaseSave = () => saveDocument("fmv_lease", fmvLeaseFormData, "FMV lease saved", setFmvLeaseSaving);
 
   const handleFMVLeaseGeneratePDF = async () => {
     if (!fmvLeasePreviewRef.current || !fmvLeaseFormData) {
@@ -3621,80 +2464,13 @@ function DocumentHubContent() {
   };
 
   // Lease Funding handlers
-  const handleLeaseFundingLineItemSwitch = async (newLineItemId: string, currentFormData: LeaseFundingFormData) => {
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (currentPortalId && dealId && currentFormData.selectedLineItemId) {
-      try {
-        await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "lease_funding",
-            lineItemId: currentFormData.selectedLineItemId,
-            configuration: currentFormData,
-          },
-        });
-
-        // Update saved config cache
-        setLeaseFundingSavedConfig((prev) => ({
-          ...prev,
-          [currentFormData.selectedLineItemId]: currentFormData,
-        }));
-      } catch (err) {
-        console.error("Auto-save on switch error:", err);
-      }
-    }
-  };
-
-  const handleLeaseFundingSave = async () => {
-    if (!leaseFundingFormData || !leaseFundingFormData.selectedLineItemId) {
-      toast.error("Please select a hardware item first");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setLeaseFundingSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "lease_funding",
-          lineItemId: leaseFundingFormData.selectedLineItemId,
-          configuration: leaseFundingFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save lease funding configuration");
-        return;
-      }
-
-      // Update saved config cache
-      setLeaseFundingSavedConfig((prev) => ({
-        ...prev,
-        [leaseFundingFormData.selectedLineItemId]: leaseFundingFormData,
-      }));
-      setLeaseFundingLastSavedData(JSON.stringify(leaseFundingFormData));
-      setLeaseFundingHasUnsavedChanges(false);
-      toast.success("Lease funding configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save lease funding configuration");
-    } finally {
-      setLeaseFundingSaving(false);
-    }
-  };
+  const handleLeaseFundingSave = () =>
+    saveDocument(
+      documentKey("lease_funding", leaseFundingFormData?.selectedLineItemId),
+      leaseFundingFormData?.selectedLineItemId ? leaseFundingFormData : null,
+      "Lease funding form saved",
+      setLeaseFundingSaving,
+    );
 
   const handleLeaseFundingGeneratePDF = async () => {
     if (!leaseFundingPreviewRef.current || !leaseFundingFormData || !leaseFundingFormData.selectedLineItemId) {
@@ -3744,48 +2520,7 @@ function DocumentHubContent() {
   };
 
   // Lease Return handlers
-  const handleLeaseReturnSave = async () => {
-    if (!leaseReturnFormData) {
-      toast.error("No data to save");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setLeaseReturnSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "lease_return",
-          configuration: leaseReturnFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save lease return configuration");
-        return;
-      }
-
-      setLeaseReturnSavedConfig(leaseReturnFormData);
-      setLeaseReturnLastSavedData(JSON.stringify(leaseReturnFormData));
-      setLeaseReturnHasUnsavedChanges(false);
-      toast.success("Lease return configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save lease return configuration");
-    } finally {
-      setLeaseReturnSaving(false);
-    }
-  };
+  const handleLeaseReturnSave = () => saveDocument("lease_return", leaseReturnFormData, "Lease return letter saved", setLeaseReturnSaving);
 
   const handleLeaseReturnGeneratePDF = async () => {
     if (!leaseReturnPreviewRef.current || !leaseReturnFormData) {
@@ -3852,48 +2587,7 @@ function DocumentHubContent() {
   };
 
   // Interterritorial handlers
-  const handleInterterritorialSave = async () => {
-    if (!interterritorialFormData) {
-      toast.error("No data to save");
-      return;
-    }
-
-    const currentPortalId = portalId;
-    const dealId = deal?.hsObjectId;
-
-    if (!currentPortalId || !dealId) {
-      toast.error("Missing portal or deal information");
-      return;
-    }
-
-    setInterterritorialSaving(true);
-    try {
-      const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-        body: {
-          portalId: currentPortalId,
-          dealId,
-          configType: "interterritorial",
-          configuration: interterritorialFormData,
-        },
-      });
-
-      if (saveError) {
-        console.error("Save error:", saveError);
-        toast.error("Failed to save interterritorial configuration");
-        return;
-      }
-
-      setInterterritorialSavedConfig(interterritorialFormData);
-      setInterterritorialLastSavedData(JSON.stringify(interterritorialFormData));
-      setInterterritorialHasUnsavedChanges(false);
-      toast.success("Interterritorial configuration saved");
-    } catch (err) {
-      console.error("Save error:", err);
-      toast.error("Failed to save interterritorial configuration");
-    } finally {
-      setInterterritorialSaving(false);
-    }
-  };
+  const handleInterterritorialSave = () => saveDocument("interterritorial", interterritorialFormData, "Interterritorial form saved", setInterterritorialSaving);
 
   const handleInterterritorialGeneratePDF = async () => {
     if (!interterritorialPreviewRef.current || !interterritorialFormData) {
@@ -3959,63 +2653,19 @@ function DocumentHubContent() {
     setShowInterterritorialPreview(true);
   };
 
-  // Get the saved config for the currently selected line item
-  const getCurrentInstallationSavedConfig = () => {
-    if (!installationFormData?.selectedLineItemId) return undefined;
-    return installationSavedConfig[installationFormData.selectedLineItemId];
-  };
-
-  // Get the saved config for the currently selected lease funding line item
-  const getCurrentLeaseFundingSavedConfig = () => {
-    if (!leaseFundingFormData?.selectedLineItemId) return undefined;
-    return leaseFundingSavedConfig[leaseFundingFormData.selectedLineItemId];
-  };
-
   // Custom Document handlers
   const handleCustomDocFormChange = useCallback((docId: string, data: Record<string, any>) => {
     setCustomDocFormData((prev) => ({ ...prev, [docId]: data }));
-  }, []);
+    schedule(documentKey("custom_document", docId), data);
+  }, [schedule]);
 
-  const handleCustomDocSave = useCallback(
-    async (docId: string) => {
-      const currentPortalId = portalId;
-      const dealId = deal?.hsObjectId;
-      const formDataToSave = customDocFormData[docId];
-
-      if (!currentPortalId || !dealId || !formDataToSave) {
-        toast.error("Missing required data for save");
-        return;
-      }
-
-      setCustomDocSaving((prev) => ({ ...prev, [docId]: true }));
-      try {
-        const { error: saveError } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId: currentPortalId,
-            dealId,
-            configType: "custom_document",
-            customDocumentId: docId,
-            configuration: formDataToSave,
-          },
-        });
-
-        if (saveError) {
-          console.error("Save error:", saveError);
-          toast.error("Failed to save custom document");
-          return;
-        }
-
-        setCustomDocSavedConfig((prev) => ({ ...prev, [docId]: formDataToSave }));
-        toast.success("Custom document saved");
-      } catch (err) {
-        console.error("Save error:", err);
-        toast.error("Failed to save custom document");
-      } finally {
-        setCustomDocSaving((prev) => ({ ...prev, [docId]: false }));
-      }
-    },
-    [portalId, deal?.hsObjectId, customDocFormData],
-  );
+  const handleCustomDocSave = (docId: string) =>
+    saveDocument(
+      documentKey("custom_document", docId),
+      customDocFormData[docId],
+      "Document saved",
+      (busy) => setCustomDocSaving((prev) => ({ ...prev, [docId]: busy })),
+    );
 
   const handleCustomDocGeneratePDF = useCallback(
     async (docId: string) => {
@@ -4029,60 +2679,7 @@ function DocumentHubContent() {
 
       setCustomDocGenerating((prev) => ({ ...prev, [docId]: true }));
       try {
-        const canvas = await html2canvas(previewRef, {
-          scale: 2,
-          useCORS: true,
-          logging: false,
-          allowTaint: true,
-        });
-
-        const pageWidthIn = 8.5;
-        const pageHeightIn = 11;
-        const imgWidth = canvas.width;
-        const imgHeight = canvas.height;
-        const aspectRatio = imgWidth / imgHeight;
-        const pdfWidth = pageWidthIn;
-        const pdfHeight = pdfWidth / aspectRatio;
-
-        const pdf = new jsPDF({
-          orientation: "portrait",
-          unit: "in",
-          format: [pageWidthIn, pageHeightIn],
-        });
-
-        if (pdfHeight <= pageHeightIn) {
-          const imgData = canvas.toDataURL("image/jpeg", 0.85);
-          pdf.addImage(imgData, "JPEG", 0, 0, pdfWidth, pdfHeight);
-        } else {
-          const totalPages = Math.ceil(pdfHeight / pageHeightIn);
-          const pixelsPerPage = canvas.height / totalPages;
-
-          for (let page = 0; page < totalPages; page++) {
-            if (page > 0) pdf.addPage();
-
-            const pageCanvas = document.createElement("canvas");
-            pageCanvas.width = canvas.width;
-            pageCanvas.height = pixelsPerPage;
-
-            const ctx = pageCanvas.getContext("2d");
-            if (ctx) {
-              ctx.drawImage(
-                canvas,
-                0,
-                page * pixelsPerPage,
-                canvas.width,
-                pixelsPerPage,
-                0,
-                0,
-                canvas.width,
-                pixelsPerPage,
-              );
-            }
-
-            const pageImgData = pageCanvas.toDataURL("image/jpeg", 0.85);
-            pdf.addImage(pageImgData, "JPEG", 0, 0, pageWidthIn, pageHeightIn);
-          }
-        }
+        const pdf = await generateMultiPagePDF(previewRef);
 
         const sanitizedName = doc.name.replace(/[^a-zA-Z0-9\s]/g, "").replace(/\s+/g, "_");
         const now = new Date();
@@ -4136,6 +2733,22 @@ function DocumentHubContent() {
     return (
       <div className="flex items-center justify-center min-h-screen bg-background">
         <Loader2 className="h-8 w-8 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  if (configsFailed) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-background">
+        <Card className="max-w-md">
+          <CardContent className="pt-6 text-center space-y-3">
+            <p className="font-semibold">Saved documents could not be loaded</p>
+            <p className="text-sm text-muted-foreground">
+              Nothing has been changed. The forms stay closed so that empty ones cannot replace your saved work.
+            </p>
+            <Button onClick={() => window.location.reload()}>Try again</Button>
+          </CardContent>
+        </Card>
       </div>
     );
   }
@@ -4195,27 +2808,18 @@ function DocumentHubContent() {
   }
 
   // Count hardware items for badge
-  const hardwareLineItems = lineItems.filter((item) => item.category?.toLowerCase() === "hardware" || !item.category);
+  const installUnitCount = installUnits(documentItems).length;
 
   // Per-document status for the nav rail dots.
   // 'in_progress' when a saved config exists for that doc, else 'not_started'.
   // (A future 'ready' state can hook into generation tracking.)
-  const docStatusMap: Record<string, "not_started" | "in_progress" | "ready"> = {
-    quote: savedConfig ? "in_progress" : "not_started",
-    installation: Object.keys(installationSavedConfig || {}).length ? "in_progress" : "not_started",
-    service_agreement: serviceAgreementSavedConfig ? "in_progress" : "not_started",
-    fmv_lease: fmvLeaseSavedConfig ? "in_progress" : "not_started",
-    lease_funding: Object.keys(leaseFundingSavedConfig || {}).length ? "in_progress" : "not_started",
-    loi: loiSavedConfig ? "in_progress" : "not_started",
-    lease_return: leaseReturnSavedConfig ? "in_progress" : "not_started",
-    interterritorial: interterritorialSavedConfig ? "in_progress" : "not_started",
-    new_customer: newCustomerSavedConfig ? "in_progress" : "not_started",
-    relocation: relocationSavedConfig ? "in_progress" : "not_started",
-    equipment_removal: removalSavedConfig ? "in_progress" : "not_started",
-    commission: commissionSavedConfig ? "in_progress" : "not_started",
+  const started = (type: string): "not_started" | "in_progress" =>
+    Object.keys(autosave.status).some((k) => k === type || k.startsWith(`${type}:`)) ? "in_progress" : "not_started";
+  const getDocStatus = (code: string): "not_started" | "in_progress" | "ready" => {
+    const custom = customDocuments.find((d) => d.code === code);
+    if (custom) return started(documentKey("custom_document", custom.id));
+    return started(code === "equipment_removal" ? "removal" : code);
   };
-  const getDocStatus = (code: string): "not_started" | "in_progress" | "ready" =>
-    docStatusMap[code] || (customDocSavedConfig?.[code] ? "in_progress" : "not_started");
 
   // Nav rail grouping (presentation only; codes map to the same TabsTrigger values)
   const navGroups: { label: string; codes: string[] }[] = [
@@ -4284,14 +2888,7 @@ function DocumentHubContent() {
   // is untouched.
   const quoteCommissionTotals =
     commissionFormData &&
-    computeCommissionTotals({
-      ...commissionFormData,
-      lineItems: mapQuoteLineItemsToCommission(formData?.lineItems || []),
-      approvalAmount: formData?.retailPrice || commissionFormData.approvalAmount || 0,
-      // Include the lease buyout in the quote-page Total Cost. A rep's explicit
-      // buyout on the Commission tab wins; otherwise derive it from the quote.
-      buyoutTradeUp: commissionFormData.buyoutTradeUp || buyoutFromQuoteConfig(formData),
-    });
+    computeCommissionTotals(syncCommissionWithQuote(commissionFormData, formData, buyoutFromQuoteConfig(formData)));
 
   return (
     <div className="min-h-screen bg-background">
@@ -4316,8 +2913,8 @@ function DocumentHubContent() {
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-1 text-[11px] text-white/80">
-              <span className="h-1.5 w-1.5 rounded-full bg-qbs-green-500" />
-              {loading ? "Syncing…" : "Synced"}
+              <span className={cn("h-1.5 w-1.5 rounded-full", saveFailed ? "bg-amber-400" : "bg-qbs-green-500")} />
+              {loading ? "Syncing…" : saveFailed ? "Not saved, retrying" : saveBusy ? "Saving…" : "Synced"}
             </span>
             {/*
               Show Settings for admins, OR when no user roles have been
@@ -4378,7 +2975,7 @@ function DocumentHubContent() {
               <div className="text-right shrink-0">
                 <div className="eyebrow leading-none">Deal Value</div>
                 <div className="text-base font-bold text-qbs-navy tabular-nums leading-tight">
-                  ${deal.amount.toLocaleString()}
+                  ${deal.amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
               </div>
             )}
@@ -4399,7 +2996,7 @@ function DocumentHubContent() {
             <div className="flex items-center gap-1.5">
               <Package className="h-3 w-3" />
               <span>
-                {lineItems.length} item{lineItems.length !== 1 ? "s" : ""}
+                {quotedItems.length} item{quotedItems.length !== 1 ? "s" : ""}
               </span>
             </div>
           </div>
@@ -4484,12 +3081,12 @@ function DocumentHubContent() {
                             >
                               {doc.name}
                             </span>
-                            {doc.code === "installation" && hardwareLineItems.length > 0 && (
+                            {doc.code === "installation" && installUnitCount > 0 && (
                               <Badge
                                 variant="outline"
                                 className={`ml-1.5 text-[10px] px-1 py-0 transition-opacity duration-150 ${navExpanded ? "opacity-100" : "opacity-0 group-hover/rail:opacity-100"}`}
                               >
-                                {hardwareLineItems.length}
+                                {installUnitCount}
                               </Badge>
                             )}
                             <span
@@ -4587,13 +3184,15 @@ function DocumentHubContent() {
                     <QuoteForm
                       standardTerms={dealerInfo?.termsAndConditions}
                       deal={deal}
-                      company={company}
+                      company={crmCompany}
                       contacts={contacts}
                       lineItems={lineItems}
                       dealOwner={dealOwner}
                       onFormChange={handleFormChange}
                       portalId={portalId || undefined}
-                      savedConfig={savedConfig || undefined}
+                      savedConfig={formData || savedConfig || undefined}
+                      replacement={quoteReplacement}
+                      patch={quotePatch}
                       formCustomization={dealerSettings.form_customization?.quote}
                       defaultTerms={dealerSettings.default_terms}
                       documentLabel={docLabel("quote")}
@@ -4812,7 +3411,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handlePreview}
-                    autosave={saving ? "saving" : lastSavedData ? "saved" : "idle"}
+                    autosave={saving ? "saving" : saveState("quote")}
                   />
                 </div>
               </div>
@@ -4830,30 +3429,19 @@ function DocumentHubContent() {
                 <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
                   <div className="space-y-4 min-w-0">
                     <InstallationForm
-                      deal={deal}
                       company={company}
-                      contacts={contacts}
-                      lineItems={lineItems}
                       dealOwner={dealOwner}
                       meterMethods={dealerSettings.meter_methods || []}
                       ccaValue={dealerSettings.cca_value || ""}
                       portalId={portalId || ""}
                       onFormChange={handleInstallationFormChange}
-                      onLineItemSwitch={handleInstallationLineItemSwitch}
-                      savedConfig={getCurrentInstallationSavedConfig()}
-                      labeledContacts={labeledContacts || undefined}
-                      quoteLineItems={(formData?.lineItems || savedConfig?.lineItems)?.map((li) => ({
-                        id: li.id,
-                        model: li.model,
-                        description: li.description,
-                        quantity: li.quantity,
-                        productType: li.productType || "",
-                        parentLineItemId: li.parentLineItemId || "",
-                        itemNumber: li.itemNumber || "",
-                      }))}
+                      sheets={installationSheets}
+                      initialUnitId={installationFormData?.selectedLineItemId}
+                      labeledContacts={documentContacts}
+                      items={itemsForInstallation}
                       defaultMeterMethod={
                         serviceAgreementFormData?.meterMethod ||
-                        lineItems.find((li: any) => li.meterMethod)?.meterMethod ||
+                        documentItems.find((li) => li.meterMethod)?.meterMethod ||
                         ""
                       }
                     />
@@ -4877,13 +3465,18 @@ function DocumentHubContent() {
                   </div>
                   <SummaryRail
                     title="Installation summary"
-                    metrics={[{ label: "Hardware items", value: hardwareLineItems.length, emphasis: true }]}
+                    metrics={[{ label: "Units to install", value: installUnitCount, emphasis: true }]}
                     onGenerate={handleInstallationGeneratePDF}
                     generating={installationGenerating}
                     canGenerate={userPermissions.can_generate && !!installationFormData?.selectedLineItemId}
+                    generateHint={
+                      userPermissions.can_generate && !installationFormData?.selectedLineItemId
+                        ? "Select a unit to generate its installation sheet."
+                        : undefined
+                    }
                     generateLabel="Generate PDF"
                     onPreview={handleInstallationPreview}
-                    autosave={installationSaving ? "saving" : installationFormData ? "saved" : "idle"}
+                    autosave={installationFormData ? saveState("installation", installationFormData.selectedLineItemId) : "idle"}
                   />
                 </div>
               </div>
@@ -4903,99 +3496,16 @@ function DocumentHubContent() {
                     <ServiceAgreementForm
                       standardTerms={documentTerms.service_agreement}
                       formData={
-                        serviceAgreementFormData || {
-                          customerNumber: "",
-                          customerNumberOverride: "",
-                          meterMethod: "",
-                          shipToCompany: "",
-                          shipToAddress: "",
-                          shipToCity: "",
-                          shipToState: "",
-                          shipToZip: "",
-                          shipToAttn: "",
-                          shipToPhone: "",
-                          shipToEmail: "",
-                          billToCompany: "",
-                          billToAddress: "",
-                          billToCity: "",
-                          billToState: "",
-                          billToZip: "",
-                          billToAttn: "",
-                          billToPhone: "",
-                          billToEmail: "",
-                          maintenanceType: "",
-                          paperStaples: supplyDefault(resolveSupplyOptions(dealerSettings)),
-                          drumToner: "",
-                          serials: {},
-                           locations: {},
-                          effectiveDate: null,
-                          contractLengthMonths: "",
-                          billingPeriod: "monthly",
-                          rates: {},
-                        }
+                        serviceAgreementFormData || blankAgreement
                       }
                       onChange={handleServiceAgreementFormChange}
-                      company={
-                        company
-                          ? {
-                              name: company.name,
-                              customerNumber: company.customerNumber,
-                              // Ship To (Delivery) Address
-                              deliveryAddress: company.deliveryAddress,
-                              deliveryAddress2: company.deliveryAddress2,
-                              deliveryCity: company.deliveryCity,
-                              deliveryState: company.deliveryState,
-                              deliveryZip: company.deliveryZip,
-                              // Bill To (AP) Address
-                              apAddress: company.apAddress,
-                              apAddress2: company.apAddress2,
-                              apCity: company.apCity,
-                              apState: company.apState,
-                              apZip: company.apZip,
-                              // Fallback address
-                              address: company.address,
-                              address2: company.address2,
-                              city: company.city,
-                              state: company.state,
-                              zip: company.zip,
-                            }
-                          : null
-                      }
-                      lineItems={
-                        formData?.lineItems?.length
-                          ? formData.lineItems.map((li) => ({
-                              id: li.id,
-                              name: li.description || li.model,
-                              model: li.model,
-                              description: li.description,
-                              quantity: li.quantity,
-                              price: li.price,
-                              cost: li.cost,
-                              sku: li.model,
-                              category: li.productType || "",
-                              itemNumber: li.itemNumber || "",
-                              parentLineItemId: li.parentLineItemId || "",
-                              serial: li.serial || "",
-                              equipmentId: li.equipmentId || "",
-                            }))
-                          : lineItems
-                      }
+                      company={company}
+                      lineItems={quotedItems}
                       dealerSettings={dealerSettings}
-                      savedConfig={serviceAgreementSavedConfig}
-                      labeledContacts={labeledContacts || { shippingContact: null, apContact: null, itContact: null }}
-                      quoteFormData={
-                        formData
-                          ? {
-                              includedBWCopies: String(formData.includedBWCopies),
-                              includedColorCopies: String(formData.includedColorCopies),
-                              overageBWRate: String(formData.overageBWRate),
-                              overageColorRate: String(formData.overageColorRate),
-                              serviceBaseRate: String(formData.serviceBaseRate),
-                              serviceBillingPeriod: formData.serviceBillingPeriod || "monthly",
-                            }
-                          : null
-                      }
-                      installationConfigs={installationSavedConfig}
+                      isNew={!hasSavedAgreement}
+                      labeledContacts={documentContacts}
+                      quoteFormData={agreementQuote}
+                      installationConfigs={installationSheets}
                       equipmentLocationDefault={equipmentLocationDefault}
                     />
                     <div className="flex pt-3 border-t">
@@ -5021,7 +3531,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleServiceAgreementPreview}
-                    autosave={serviceAgreementSaving ? "saving" : serviceAgreementFormData ? "saved" : "idle"}
+                    autosave={saveState("service_agreement")}
                   />
                 </div>
               </div>
@@ -5039,65 +3549,13 @@ function DocumentHubContent() {
                     <FMVLeaseForm
                       standardTerms={documentTerms.fmv_lease}
                       formData={
-                        fmvLeaseFormData || {
-                          companyLegalName: "",
-                          phone: "",
-                          billingAddress: "",
-                          billingCity: "",
-                          billingState: "",
-                          billingZip: "",
-                          equipmentAddress: "",
-                          equipmentCity: "",
-                          equipmentState: "",
-                          equipmentZip: "",
-                          equipmentItems: [],
-                          termInMonths: "",
-                          paymentFrequency: "monthly",
-                          firstPaymentDate: null,
-                          paymentAmount: "",
-                        }
+                        fmvLeaseFormData || (emptyLease() as FMVLeaseFormData)
                       }
                       onChange={handleFMVLeaseFormChange}
-                      company={
-                        company
-                          ? {
-                              name: company.name,
-                              phone: company.phone,
-                              deliveryAddress: company.deliveryAddress,
-                              deliveryAddress2: company.deliveryAddress2,
-                              deliveryCity: company.deliveryCity,
-                              deliveryState: company.deliveryState,
-                              deliveryZip: company.deliveryZip,
-                              apAddress: company.apAddress,
-                              apAddress2: company.apAddress2,
-                              apCity: company.apCity,
-                              apState: company.apState,
-                              apZip: company.apZip,
-                              address: company.address,
-                              address2: company.address2,
-                              city: company.city,
-                              state: company.state,
-                              zip: company.zip,
-                            }
-                          : null
-                      }
-                      lineItems={lineItems}
-                      savedConfig={fmvLeaseSavedConfig}
-                      serviceAgreementFormData={
-                        serviceAgreementFormData
-                          ? {
-                              contractLengthMonths: serviceAgreementFormData.contractLengthMonths,
-                              effectiveDate: serviceAgreementFormData.effectiveDate,
-                            }
-                          : null
-                      }
-                      quoteFormData={
-                        formData
-                          ? {
-                              serviceBaseRate: formData.serviceBaseRate,
-                            }
-                          : null
-                      }
+                      company={company}
+                      lineItems={documentItems}
+                      serviceAgreementFormData={serviceAgreementFormData}
+                      quoteFormData={quoteForDocuments}
                     />
                     <div className="flex pt-3 border-t">
                       <Button variant="outline" size="sm" onClick={handleFMVLeaseSave} disabled={fmvLeaseSaving}>
@@ -5115,7 +3573,7 @@ function DocumentHubContent() {
                     metrics={[
                       {
                         label: "Monthly payment",
-                        value: fmvLeaseFormData?.paymentAmount ? `$${fmvLeaseFormData.paymentAmount}` : "—",
+                        value: fmvLeaseFormData?.paymentAmount ? formatMoney(fmvLeaseFormData.paymentAmount) : "-",
                         emphasis: true,
                       },
                     ]}
@@ -5124,7 +3582,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleFMVLeasePreview}
-                    autosave={fmvLeaseSaving ? "saving" : fmvLeaseFormData ? "saved" : "idle"}
+                    autosave={saveState("fmv_lease")}
                   />
                 </div>
               </div>
@@ -5142,43 +3600,14 @@ function DocumentHubContent() {
                 <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
                   <div className="space-y-4 min-w-0">
                     <LeaseFundingForm
-                      deal={deal}
-                      company={
-                        company
-                          ? {
-                              name: company.name,
-                              deliveryAddress: company.deliveryAddress,
-                              deliveryAddress2: company.deliveryAddress2,
-                              deliveryCity: company.deliveryCity,
-                              deliveryState: company.deliveryState,
-                              deliveryZip: company.deliveryZip,
-                              address: company.address,
-                              address2: company.address2,
-                              city: company.city,
-                              state: company.state,
-                              zip: company.zip,
-                            }
-                          : null
-                      }
-                      lineItems={lineItems}
+                      company={company}
+                      lineItems={documentItems}
                       dealOwner={dealOwner}
-                      fmvLeaseFormData={
-                        fmvLeaseFormData
-                          ? {
-                              companyLegalName: fmvLeaseFormData.companyLegalName,
-                              equipmentAddress: fmvLeaseFormData.equipmentAddress,
-                              equipmentCity: fmvLeaseFormData.equipmentCity,
-                              equipmentState: fmvLeaseFormData.equipmentState,
-                              equipmentZip: fmvLeaseFormData.equipmentZip,
-                              termInMonths: fmvLeaseFormData.termInMonths,
-                              paymentAmount: fmvLeaseFormData.paymentAmount,
-                            }
-                          : null
-                      }
+                      fmvLeaseFormData={currentLease}
                       portalId={portalId || undefined}
                       onFormChange={handleLeaseFundingFormChange}
-                      onLineItemSwitch={handleLeaseFundingLineItemSwitch}
-                      savedConfig={getCurrentLeaseFundingSavedConfig()}
+                      sheets={leaseFundingSheets}
+                      initialUnitId={leaseFundingFormData?.selectedLineItemId}
                     />
                     <div className="flex pt-3 border-t">
                       <Button
@@ -5201,7 +3630,7 @@ function DocumentHubContent() {
                     metrics={[
                       {
                         label: "Monthly payment",
-                        value: leaseFundingFormData?.monthlyPayment ? `$${leaseFundingFormData.monthlyPayment}` : "—",
+                        value: leaseFundingFormData?.monthlyPayment ? formatMoney(leaseFundingFormData.monthlyPayment) : "-",
                         emphasis: true,
                       },
                     ]}
@@ -5210,7 +3639,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleLeaseFundingPreview}
-                    autosave={leaseFundingSaving ? "saving" : leaseFundingFormData ? "saved" : "idle"}
+                    autosave={leaseFundingFormData ? saveState("lease_funding", leaseFundingFormData.selectedLineItemId) : "idle"}
                   />
                 </div>
               </div>
@@ -5227,26 +3656,12 @@ function DocumentHubContent() {
                   <div className="space-y-4 min-w-0">
                     <LoiForm
                       company={company}
-                      lineItems={lineItems || []}
                       dealOwner={dealOwner}
-                      fmvLeaseFormData={
-                        fmvLeaseFormData
-                          ? {
-                              companyLegalName: fmvLeaseFormData.companyLegalName,
-                              billingAddress: fmvLeaseFormData.billingAddress,
-                              billingCity: fmvLeaseFormData.billingCity,
-                              billingState: fmvLeaseFormData.billingState,
-                              billingZip: fmvLeaseFormData.billingZip,
-                              phone: fmvLeaseFormData.phone,
-                              termInMonths: fmvLeaseFormData.termInMonths,
-                              paymentAmount: fmvLeaseFormData.paymentAmount,
-                            }
-                          : null
-                      }
-                      labeledContacts={labeledContacts || null}
+                      fmvLeaseFormData={currentLease}
+                      labeledContacts={documentContacts}
                       portalId={portalId || undefined}
                       onFormChange={handleLoiFormChange}
-                      savedConfig={loiSavedConfig || undefined}
+                      savedConfig={loiFormData || undefined}
                     />
                     <div className="flex pt-3 border-t">
                       <Button variant="outline" size="sm" onClick={handleLoiSave} disabled={loiSaving}>
@@ -5266,7 +3681,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleLoiPreview}
-                    autosave={loiSaving ? "saving" : loiFormData ? "saved" : "idle"}
+                    autosave={saveState("loi")}
                   />
                 </div>
               </div>
@@ -5306,7 +3721,7 @@ function DocumentHubContent() {
                       }
                       portalId={portalId || undefined}
                       onFormChange={handleLeaseReturnFormChange}
-                      savedConfig={leaseReturnSavedConfig}
+                      savedConfig={leaseReturnFormData}
                     />
                     <div className="flex pt-3 border-t">
                       <Button variant="outline" size="sm" onClick={handleLeaseReturnSave} disabled={leaseReturnSaving}>
@@ -5326,7 +3741,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleLeaseReturnPreview}
-                    autosave={leaseReturnSaving ? "saving" : leaseReturnFormData ? "saved" : "idle"}
+                    autosave={saveState("lease_return")}
                   />
                 </div>
               </div>
@@ -5381,37 +3796,12 @@ function DocumentHubContent() {
                       dealerInfo={dealerInfo}
                       dealerSettings={dealerSettings}
                       dealOwner={dealOwner}
-                      lineItems={lineItems}
-                      fmvLeaseFormData={
-                        fmvLeaseFormData
-                          ? {
-                              companyLegalName: fmvLeaseFormData.companyLegalName,
-                              equipmentAddress: fmvLeaseFormData.equipmentAddress,
-                              equipmentCity: fmvLeaseFormData.equipmentCity,
-                              equipmentState: fmvLeaseFormData.equipmentState,
-                              equipmentZip: fmvLeaseFormData.equipmentZip,
-                              phone: fmvLeaseFormData.phone,
-                            }
-                          : null
-                      }
-                      serviceAgreementFormData={
-                        serviceAgreementFormData
-                          ? {
-                              rates: serviceAgreementFormData.rates,
-                              contractLengthMonths: serviceAgreementFormData.contractLengthMonths,
-                              shipToCompany: serviceAgreementFormData.shipToCompany,
-                              shipToAddress: serviceAgreementFormData.shipToAddress,
-                              shipToCity: serviceAgreementFormData.shipToCity,
-                              shipToState: serviceAgreementFormData.shipToState,
-                              shipToZip: serviceAgreementFormData.shipToZip,
-                              shipToAttn: serviceAgreementFormData.shipToAttn,
-                              shipToPhone: serviceAgreementFormData.shipToPhone,
-                              shipToEmail: serviceAgreementFormData.shipToEmail,
-                            }
-                          : null
-                      }
-                      quoteFormData={formData ? { phone: formData.phone } : null}
-                      savedConfig={interterritorialSavedConfig}
+                      company={company}
+                      customerContact={documentContacts.shippingContact}
+                      lineItems={documentItems}
+                      fmvLeaseFormData={currentLease}
+                      serviceAgreementFormData={currentAgreement}
+                      quoteFormData={quoteForDocuments}
                       canEditCost={userPermissions.is_admin}
                     />
                     <div className="flex pt-3 border-t">
@@ -5437,7 +3827,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleInterterritorialPreview}
-                    autosave={interterritorialSaving ? "saving" : interterritorialFormData ? "saved" : "idle"}
+                    autosave={saveState("interterritorial")}
                   />
                 </div>
               </div>
@@ -5522,7 +3912,7 @@ function DocumentHubContent() {
                       company={company}
                       dealOwner={dealOwner}
                       labeledContacts={labeledContacts || undefined}
-                      savedConfig={newCustomerSavedConfig}
+                      savedConfig={null}
                       onClearAll={handleNewCustomerClearAll}
                     />
                     <div className="flex pt-3 border-t">
@@ -5543,7 +3933,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleNewCustomerPreview}
-                    autosave={newCustomerSaving ? "saving" : newCustomerFormData ? "saved" : "idle"}
+                    autosave={saveState("new_customer")}
                   />
                 </div>
               </div>
@@ -5577,7 +3967,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleRelocationPreview}
-                    autosave={relocationSaving ? "saving" : relocationFormData ? "saved" : "idle"}
+                    autosave={saveState("relocation")}
                   />
                 </div>
               </div>
@@ -5596,11 +3986,12 @@ function DocumentHubContent() {
                   <div className="space-y-4 min-w-0">
                     <RemovalForm
                       company={company}
-                      labeledContacts={labeledContacts}
+                      labeledContacts={documentContacts}
                       dealOwner={dealOwner}
-                      lineItems={lineItems}
+                      lineItems={documentItems}
+                      outgoing={outgoingEquipment}
                       onFormChange={handleRemovalFormChange}
-                      savedConfig={removalSavedConfig}
+                      savedConfig={removalFormData}
                     />
                     <div className="flex pt-3 border-t">
                       <Button variant="outline" size="sm" onClick={handleRemovalSave} disabled={removalSaving}>
@@ -5620,7 +4011,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleRemovalPreview}
-                    autosave={removalSaving ? "saving" : removalFormData ? "saved" : "idle"}
+                    autosave={saveState("removal")}
                   />
                 </div>
               </div>
@@ -5647,8 +4038,9 @@ function DocumentHubContent() {
                       // Quote-page Additional Costs section also writes) so edits
                       // made there are reflected when the Commission tab mounts —
                       // falling back to the persisted saved config.
-                      savedConfig={commissionFormData || commissionSavedConfig}
-                      quoteConfig={formData || savedConfig}
+                      savedConfig={commissionFormData}
+                      quoteConfig={quoteForCommission}
+                      lease={{ term: currentLease.termInMonths, payment: currentLease.paymentFrequency === "monthly" ? currentLease.paymentAmount : "" }}
                       commissionUsers={commissionUsers}
                     />
                     <div className="flex pt-3 border-t">
@@ -5676,7 +4068,7 @@ function DocumentHubContent() {
                     canGenerate={userPermissions.can_generate}
                     generateLabel="Generate PDF"
                     onPreview={handleCommissionPreview}
-                    autosave={commissionSaving ? "saving" : commissionFormData ? "saved" : "idle"}
+                    autosave={saveState("commission")}
                   />
                 </div>
               </div>
@@ -5701,7 +4093,7 @@ function DocumentHubContent() {
                       company={company}
                       deal={deal}
                       dealOwner={dealOwner}
-                      lineItems={lineItems}
+                      lineItems={customDocItems}
                       labeledContacts={labeledContacts}
                       companyContacts={companyContacts || undefined}
                       properties={properties || undefined}
@@ -5924,14 +4316,14 @@ function DocumentHubContent() {
                   }
                 : undefined
             }
-            lineItems={lineItems}
+            lineItems={quotedItems}
             termsAndConditions={
               serviceAgreementFormData?.overrideTerms
                 ? serviceAgreementFormData?.overrideTermsText || ""
                 : documentTerms.service_agreement
             }
             documentStyles={dealerSettings.document_styles}
-            installationConfigs={installationSavedConfig}
+            installationConfigs={installationSheets}
             supplyOptions={dealerSettings.supply_options}
             supplyLabel={dealerSettings.supply_label}
             drumTonerOptions={dealerSettings.drum_toner_options}
@@ -5963,14 +4355,14 @@ function DocumentHubContent() {
                           }
                         : undefined
                     }
-                    lineItems={lineItems}
+                    lineItems={quotedItems}
                     termsAndConditions={
                       serviceAgreementFormData?.overrideTerms
                         ? serviceAgreementFormData?.overrideTermsText || ""
                         : documentTerms.service_agreement
                     }
                     documentStyles={dealerSettings.document_styles}
-                    installationConfigs={installationSavedConfig}
+                    installationConfigs={installationSheets}
                     supplyOptions={dealerSettings.supply_options}
                     supplyLabel={dealerSettings.supply_label}
                     drumTonerOptions={dealerSettings.drum_toner_options}
@@ -6301,7 +4693,7 @@ function DocumentHubContent() {
                 ? {
                     name: dealerInfo.companyName,
                     address: dealerInfo.address.split(",")[0] || "",
-                    city: "",
+                    city: dealerInfo.address.split(",").slice(1).join(",").trim(),
                     state: "",
                     zip: "",
                     phone: dealerInfo.phone,
@@ -6331,7 +4723,7 @@ function DocumentHubContent() {
                         ? {
                             name: dealerInfo.companyName,
                             address: dealerInfo.address.split(",")[0] || "",
-                            city: "",
+                            city: dealerInfo.address.split(",").slice(1).join(",").trim(),
                             state: "",
                             zip: "",
                             phone: dealerInfo.phone,

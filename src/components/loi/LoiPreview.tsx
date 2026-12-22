@@ -14,7 +14,7 @@ export const LoiPreview = forwardRef<HTMLDivElement, LoiPreviewProps>(
       if (!date) return "";
       const d = typeof date === "string" ? new Date(date) : date;
       if (isNaN(d.getTime())) return "";
-      return format(d, "M/d/yy");
+      return format(d, "MM/dd/yyyy");
     };
 
     // Build customer header address string

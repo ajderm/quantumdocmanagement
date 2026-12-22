@@ -1,3 +1,4 @@
+import { cityStateZip } from "@/lib/companyAddress";
 import { forwardRef } from 'react';
 import type { InstallationFormData, LinkedAccessoryItem } from './InstallationForm';
 import type { DocumentStyles } from '@/components/commission/CommissionPreview';
@@ -95,7 +96,7 @@ export const InstallationPreview = forwardRef<HTMLDivElement, InstallationPrevie
               <tbody>
                 <tr><td className="font-bold w-16">Company:</td><td>{formData.shipToCompany}</td></tr>
                 <tr><td className="font-bold">Address:</td><td>{formData.shipToAddress}</td></tr>
-                <tr><td className="font-bold">City/St/Zip:</td><td>{formData.shipToCity}, {formData.shipToState} {formData.shipToZip}</td></tr>
+                <tr><td className="font-bold">City/St/Zip:</td><td>{cityStateZip(formData.shipToCity, formData.shipToState, formData.shipToZip)}</td></tr>
                 <tr><td className="font-bold">ATTN:</td><td>{formData.shipToAttn}</td></tr>
                 <tr><td className="font-bold">Phone:</td><td>{formData.shipToPhone}</td></tr>
                 <tr><td className="font-bold align-top">Email:</td><td className="break-all">{formData.shipToEmail}</td></tr>
@@ -108,7 +109,7 @@ export const InstallationPreview = forwardRef<HTMLDivElement, InstallationPrevie
               <tbody>
                 <tr><td className="font-bold w-16">Company:</td><td>{formData.billToCompany}</td></tr>
                 <tr><td className="font-bold">Address:</td><td>{formData.billToAddress}</td></tr>
-                <tr><td className="font-bold">City/St/Zip:</td><td>{formData.billToCity}, {formData.billToState} {formData.billToZip}</td></tr>
+                <tr><td className="font-bold">City/St/Zip:</td><td>{cityStateZip(formData.billToCity, formData.billToState, formData.billToZip)}</td></tr>
                 <tr><td className="font-bold">ATTN:</td><td>{formData.billToAttn}</td></tr>
                 <tr><td className="font-bold">Phone:</td><td>{formData.billToPhone}</td></tr>
                 <tr><td className="font-bold align-top">Email:</td><td className="break-all">{formData.billToEmail}</td></tr>
@@ -135,16 +136,20 @@ export const InstallationPreview = forwardRef<HTMLDivElement, InstallationPrevie
               <tr className="border-b border-gray-300">
                 <td className="py-1">{formData.installedQty}</td>
                 <td className="py-1">{formData.installedItemNumber}</td>
-                <td className="py-1 pl-2">{formData.installedModel}</td>
+                <td className="py-1 pl-2">
+                  {formData.installedModel}
+                  {formData.installedDescription && formData.installedDescription.trim().toLowerCase() !== (formData.installedModel || '').trim().toLowerCase()
+                    ? ` - ${formData.installedDescription}` : ''}
+                </td>
                 <td className="py-1">{formData.installedSerial}</td>
                 <td className="py-1">{formData.installedMacAddress}</td>
                 <td className="py-1">{formData.installedIpAddress}</td>
               </tr>
-              {formData.linkedAccessories?.map((acc) => (
+              {formData.linkedAccessories?.filter((acc) => acc.quantity > 0).map((acc) => (
                 <tr key={acc.id} className="border-b border-gray-200 bg-gray-50">
                   <td className="py-1">{acc.quantity}</td>
                   <td className="py-1">{acc.itemNumber}</td>
-                  <td className="py-1 pl-2">{acc.model} <span className="text-[9px] text-gray-500">({acc.productType})</span></td>
+                  <td className="py-1 pl-2">{acc.model} {acc.productType && <span className="text-[8px] text-gray-500">({acc.productType})</span>}</td>
                   <td className="py-1"></td>
                   <td className="py-1"></td>
                   <td className="py-1"></td>

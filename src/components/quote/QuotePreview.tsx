@@ -1,3 +1,4 @@
+import { formatCopyRate } from "@/lib/serviceAgreement";
 import { forwardRef } from "react";
 import type { QuoteFormData } from "./QuoteForm";
 import type { DocumentStyles } from "@/lib/documentFontSizes";
@@ -48,7 +49,17 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
     };
 
     const hasServiceAgreement =
-      formData.serviceBaseRate > 0 || formData.includedBWCopies > 0 || formData.includedColorCopies > 0;
+      formData.serviceBaseRate > 0 ||
+      formData.includedBWCopies > 0 ||
+      formData.includedColorCopies > 0 ||
+      // Cost per copy: nothing included and no base charge, only rates.
+      formData.overageBWRate > 0 ||
+      formData.overageColorRate > 0;
+    const isCostPerCopy =
+      !(formData.serviceBaseRate > 0) && !(formData.includedBWCopies > 0) && !(formData.includedColorCopies > 0);
+    const termLine = (index: number) => (index < formData.selectedTerms.length - 1 ? "border-b border-gray-300" : "");
+    const perMonth = (amount: number) =>
+      amount.toLocaleString("en-US", { minimumFractionDigits: amount % 1 ? 2 : 0, maximumFractionDigits: 2 });
 
     // Calculate total MSRP for strikethrough display
     const totalMSRP = formData.lineItems.reduce((sum, item) => sum + (item.msrp || 0) * item.quantity, 0);
@@ -276,7 +287,9 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
             </thead>
             <tbody>
               {/* First row - main values */}
-              <tr className="border-b border-gray-300">
+              {/* Lines sit on the lease cells. On the row, PDFs draw them through the
+                  taller cells beside it. */}
+              <tr>
                 {showPurchase && (
                   <td className="py-1 align-top" rowSpan={Math.max(formData.selectedTerms.length, 1)}>
                     <div>
@@ -301,9 +314,9 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
                 )}
                 {showLease && formData.selectedTerms.length > 0 && (
                   <>
-                    <td className="py-1">{formData.selectedTerms[0]} months</td>
-                    <td className="py-1 text-right font-semibold pr-3">
-                      ${(getLeasePayment(formData.selectedTerms[0]) ?? 0).toLocaleString()}/mo
+                    <td className={`py-1 ${termLine(0)}`}>{formData.selectedTerms[0]} months</td>
+                    <td className={`py-1 text-right font-semibold pr-3 ${termLine(0)}`}>
+                      ${perMonth(getLeasePayment(formData.selectedTerms[0]) ?? 0)}/mo
                     </td>
                   </>
                 )}
@@ -315,7 +328,7 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
                     {/* Service Agreement mini-table matching blue reference layout */}
                     <table className="w-full text-[12px]">
                       <tbody>
-                        <tr>
+                        <tr className={isCostPerCopy ? "hidden" : undefined}>
                           <td className="font-bold pr-2 py-[1px]">BASE RATE</td>
                           <td className="py-[1px]">${formatCurrency(formData.serviceBaseRate)}</td>
                           <td className="text-right py-[1px]">
@@ -349,14 +362,14 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
                           <>
                             <tr>
                               <td className="font-bold pr-2 py-[1px] pt-1" rowSpan={2}>
-                                OVERAGES
+                                {isCostPerCopy ? "COST PER COPY" : "OVERAGES"}
                               </td>
                               <td className="py-[1px] pt-1">B/W @</td>
-                              <td className="text-right py-[1px] pt-1">${formData.overageBWRate.toFixed(4)}</td>
+                              <td className="text-right py-[1px] pt-1">{formatCopyRate(formData.overageBWRate)}</td>
                             </tr>
                             <tr>
                               <td className="py-[1px]">COLOR @</td>
-                              <td className="text-right py-[1px]">${formData.overageColorRate.toFixed(4)}</td>
+                              <td className="text-right py-[1px]">{formatCopyRate(formData.overageColorRate)}</td>
                             </tr>
                           </>
                         )}
@@ -368,13 +381,10 @@ export const QuotePreview = forwardRef<HTMLDivElement, QuotePreviewProps>(
               {/* Additional lease term rows */}
               {showLease &&
                 formData.selectedTerms.slice(1).map((term, idx) => (
-                  <tr
-                    key={term}
-                    className={idx === formData.selectedTerms.length - 2 ? "" : "border-b border-gray-300"}
-                  >
-                    <td className="py-1">{term} months</td>
-                    <td className="py-1 text-right font-semibold pr-3">
-                      ${(getLeasePayment(term) ?? 0).toLocaleString()}/mo
+                  <tr key={term}>
+                    <td className={`py-1 ${termLine(idx + 1)}`}>{term} months</td>
+                    <td className={`py-1 text-right font-semibold pr-3 ${termLine(idx + 1)}`}>
+                      ${perMonth(getLeasePayment(term) ?? 0)}/mo
                     </td>
                   </tr>
                 ))}

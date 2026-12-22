@@ -8,22 +8,14 @@ import {
   supplyDefault,
   resolveServiceAgreementSerial,
   resolveServiceAgreementLocation,
+  agreementUnits,
+  billingPeriodLabel,
 } from "./ServiceAgreementForm";
+import { cityStateZip } from "@/lib/companyAddress";
+import { secondaryDescription, type DocumentLineItem } from "@/lib/documentLineItems";
+import { agreementTotals, formatCopyRate, formatMoney, formatVolume, isCoveredByFirst, reviveDate } from "@/lib/serviceAgreement";
 
 import { buildDocumentFontCss } from "@/lib/documentFontSizes";
-interface LineItem {
-  id: string;
-  name: string;
-  quantity: number;
-  price: number;
-  description?: string;
-  category?: string;
-  serial?: string;
-  model?: string;
-  itemNumber?: string;
-  parentLineItemId?: string;
-}
-
 interface DealerInfo {
   company_name?: string;
   logo_url?: string;
@@ -40,7 +32,7 @@ interface DealerInfo {
 interface ServiceAgreementPreviewProps {
   formData: ServiceAgreementFormData;
   dealerInfo?: DealerInfo | null;
-  lineItems: LineItem[];
+  lineItems: DocumentLineItem[];
   termsAndConditions?: string;
   documentStyles?: { fontFamily?: string; fontColor?: string; tableBorderColor?: string; tableLineColor?: string; fontSizeOffset?: number; fontSizeOffsets?: { title?: number; header?: number; body?: number; table?: number; fine?: number; }; };
   installationConfigs?: Record<string, { installedSerial?: string; idNumber?: string }>;
@@ -58,41 +50,10 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
     const resolvedSupplyOptions = resolveSupplyOptions({ supply_options: supplyOptions });
     const resolvedSupplyLabel = resolveSupplyLabel({ supply_label: supplyLabel });
     const showDrumToner = resolveDrumTonerOptions({ drum_toner_options: drumTonerOptions }).length > 0;
-    const hardwareLineItems = (() => {
-      const hw = lineItems.filter(
-        (item) => item.category?.toLowerCase() === 'hardware'
-      );
-      let filtered: LineItem[];
-      if (hw.length === 0) {
-        const nonAccessories = lineItems.filter(
-          (item) => item.category?.toLowerCase() !== 'accessory' && !item.parentLineItemId
-        );
-        filtered = nonAccessories.length > 0 ? nonAccessories : lineItems;
-      } else {
-        filtered = hw;
-      }
-      // Enrich with serial numbers from installation configs
-      if (installationConfigs) {
-        return filtered.map(item => {
-          const installData = installationConfigs[item.id];
-          if (installData?.installedSerial && !item.serial) {
-            return { ...item, serial: installData.installedSerial };
-          }
-          return item;
-        });
-      }
-      return filtered;
-    })();
-
-    const formatCurrency = (value: string | number) => {
-      const num = typeof value === 'string' ? parseFloat(value) : value;
-      if (isNaN(num)) return '-';
-      return new Intl.NumberFormat('en-US', {
-        style: 'currency',
-        currency: 'USD',
-        minimumFractionDigits: 2,
-      }).format(num);
-    };
+    const units = agreementUnits(lineItems, installationConfigs);
+    const totals = agreementTotals(units, formData.rates, formData.billingPeriod);
+    const periodLabel = billingPeriodLabel(formData.billingPeriod);
+    const effectiveDate = reviveDate(formData.effectiveDate);
 
     const _docScopeId = 'doc-serviceagreement';
     const _docFontCss = buildDocumentFontCss(_docScopeId, documentStyles);
@@ -124,7 +85,7 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
                 {dealerInfo?.address_line2 && <>, {dealerInfo.address_line2}</>}
               </p>
               <p className="text-[12px]">
-                {[dealerInfo?.city, dealerInfo?.state, dealerInfo?.zip_code].filter(Boolean).join(', ')}
+                {cityStateZip(dealerInfo?.city, dealerInfo?.state, dealerInfo?.zip_code)}
               </p>
               {dealerInfo?.phone && <p className="text-[12px]">Phone: {dealerInfo.phone}</p>}
               {dealerInfo?.website && <p className="text-[12px]">{dealerInfo.website}</p>}
@@ -170,7 +131,7 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
                 </tr>
                 <tr className="border-b border-gray-300">
                   <td className="py-1 font-semibold">City/State/Zip</td>
-                  <td className="py-1">{[formData.shipToCity, formData.shipToState, formData.shipToZip].filter(Boolean).join(', ')}</td>
+                  <td className="py-1">{cityStateZip(formData.shipToCity, formData.shipToState, formData.shipToZip)}</td>
                 </tr>
                 <tr className="border-b border-gray-300">
                   <td className="py-1 font-semibold">Attn</td>
@@ -207,7 +168,7 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
                 </tr>
                 <tr className="border-b border-gray-300">
                   <td className="py-1 font-semibold">City/State/Zip</td>
-                  <td className="py-1">{[formData.billToCity, formData.billToState, formData.billToZip].filter(Boolean).join(', ')}</td>
+                  <td className="py-1">{cityStateZip(formData.billToCity, formData.billToState, formData.billToZip)}</td>
                 </tr>
                 <tr className="border-b border-gray-300">
                   <td className="py-1 font-semibold">Attn</td>
@@ -248,7 +209,7 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
                 <td className="py-1 text-center">{formData.maintenanceType || '-'}</td>
                 <td className="py-1 text-center">{formData.paperStaples || supplyDefault(resolvedSupplyOptions)}</td>
                 {showDrumToner && <td className="py-1 text-center">{formData.drumToner || '-'}</td>}
-                <td className="py-1 text-center">{formData.effectiveDate ? format(formData.effectiveDate, 'MM/dd/yyyy') : '-'}</td>
+                <td className="py-1 text-center">{effectiveDate ? format(effectiveDate, 'MM/dd/yyyy') : '-'}</td>
                 <td className="py-1 text-center">{formData.contractLengthMonths ? `${formData.contractLengthMonths} Months` : '-'}</td>
               </tr>
             </tbody>
@@ -271,21 +232,21 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
               </tr>
             </thead>
             <tbody>
-              {hardwareLineItems.length === 0 ? (
+              {units.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-2 text-center text-gray-400">No equipment items</td>
                 </tr>
               ) : (
-                hardwareLineItems.map((item) => (
+                units.map((item) => (
                   <tr key={item.id} className="border-b border-gray-300">
                     <td className="py-1">{item.quantity}</td>
                     <td className="py-1">{item.name}</td>
-                    <td className="py-1">{item.description || '-'}</td>
+                    <td className="py-1">{secondaryDescription(item) || '-'}</td>
                     <td className="py-1">
                       {resolveServiceAgreementSerial(formData.serials, item.id, item.serial) || '-'}
                     </td>
                     <td className="py-1">
-                      {resolveServiceAgreementLocation(formData.locations, item.id, equipmentLocationDefault) || '-'}
+                      {resolveServiceAgreementLocation(formData.locations, item.id, item.location || equipmentLocationDefault) || '-'}
                     </td>
                   </tr>
                 ))
@@ -303,7 +264,7 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
               </tr>
               <tr className="border-b border-gray-300">
                 <th className="py-1 text-left"><span className="underline">Model</span></th>
-                <th className="py-1 text-center"><span className="underline">Base Rate ({formData.billingPeriod === 'quarterly' ? 'Quarterly' : formData.billingPeriod === 'annual' ? 'Annual' : 'Monthly'})</span></th>
+                <th className="py-1 text-center"><span className="underline">Base Rate ({periodLabel})</span></th>
                 <th className="py-1 text-center"><span className="underline">Includes (B/W)</span></th>
                 <th className="py-1 text-center"><span className="underline">Includes (Color)</span></th>
                 <th className="py-1 text-center"><span className="underline">Overages (B/W)</span></th>
@@ -311,62 +272,42 @@ export const ServiceAgreementPreview = forwardRef<HTMLDivElement, ServiceAgreeme
               </tr>
             </thead>
             <tbody>
-              {hardwareLineItems.length === 0 ? (
+              {units.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-2 text-center text-gray-400">No hardware items</td>
                 </tr>
               ) : (
-                hardwareLineItems.map((item) => {
-                  const rates = formData.rates[item.id] || { includesBW: '', includesColor: '', overagesBW: '', overagesColor: '', baseRate: '' };
+                units.map((item, index) => {
+                  const rates = formData.rates?.[item.id];
+                  const covered = index > 0 && totals.hasBaseCharge && isCoveredByFirst(rates);
+                  const hasCopyRate = parseFloat(rates?.overagesBW || '') > 0 || parseFloat(rates?.overagesColor || '') > 0;
+                  // No amount per period: billed per copy at the rates shown.
+                  const base = parseFloat(rates?.baseRate || '') > 0 ? formatMoney(rates?.baseRate) : totals.hasBaseCharge || !hasCopyRate ? '-' : 'None';
                   return (
                     <tr key={item.id} className="border-b border-gray-300">
                       <td className="py-1">{item.name}</td>
-                      <td className="py-1 text-center">{rates.baseRate ? formatCurrency(rates.baseRate) : '-'}</td>
-                      <td className="py-1 text-center">{rates.includesBW || '-'}</td>
-                      <td className="py-1 text-center">{rates.includesColor || '-'}</td>
-                      <td className="py-1 text-center">{rates.overagesBW ? formatCurrency(rates.overagesBW) : '-'}</td>
-                      <td className="py-1 text-center">{rates.overagesColor ? formatCurrency(rates.overagesColor) : '-'}</td>
+                      <td className="py-1 text-center">{covered ? 'Included above' : base}</td>
+                      <td className="py-1 text-center">{covered ? 'Shared' : formatVolume(rates?.includesBW)}</td>
+                      <td className="py-1 text-center">{covered ? 'Shared' : formatVolume(rates?.includesColor)}</td>
+                      <td className="py-1 text-center">{formatCopyRate(rates?.overagesBW)}</td>
+                      <td className="py-1 text-center">{formatCopyRate(rates?.overagesColor)}</td>
                     </tr>
                   );
                 })
               )}
-              {/* Total Base Rate row when multiple units */}
-              {hardwareLineItems.length > 1 && (
+              {/* Totals. Left out for cost per copy, which has no amount per period. */}
+              {totals.hasBaseCharge && units.length > 1 && (
                 <tr className="border-t-2 border-black font-bold">
-                  <td className="py-1">Total ({formData.billingPeriod === 'quarterly' ? 'Quarterly' : formData.billingPeriod === 'annual' ? 'Annual' : 'Monthly'})</td>
-                  <td className="py-1 text-center">
-                    {(() => {
-                      const total = hardwareLineItems.reduce((sum, item) => {
-                        const rate = formData.rates[item.id]?.baseRate;
-                        return sum + (rate ? parseFloat(String(rate)) || 0 : 0);
-                      }, 0);
-                      return total > 0 ? formatCurrency(total) : '-';
-                    })()}
-                  </td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
+                  <td className="py-1">Total ({periodLabel})</td>
+                  <td className="py-1 text-center">{formatMoney(totals.perPeriod)}</td>
+                  <td colSpan={4}></td>
                 </tr>
               )}
-              {/* Annual Total row (always shown when at least one unit and not already annual) */}
-              {hardwareLineItems.length > 0 && formData.billingPeriod !== 'annual' && (
-                <tr className={hardwareLineItems.length > 1 ? 'font-bold' : 'border-t-2 border-black font-bold'}>
+              {totals.hasBaseCharge && formData.billingPeriod !== 'annual' && (
+                <tr className={units.length > 1 ? 'font-bold' : 'border-t-2 border-black font-bold'}>
                   <td className="py-1">Annual Total</td>
-                  <td className="py-1 text-center">
-                    {(() => {
-                      const periodsPerYear = formData.billingPeriod === 'quarterly' ? 4 : 12;
-                      const total = hardwareLineItems.reduce((sum, item) => {
-                        const rate = formData.rates[item.id]?.baseRate;
-                        return sum + (rate ? parseFloat(String(rate)) || 0 : 0);
-                      }, 0) * periodsPerYear;
-                      return total > 0 ? formatCurrency(total) : '-';
-                    })()}
-                  </td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
-                  <td className="py-1"></td>
+                  <td className="py-1 text-center">{formatMoney(totals.perYear)}</td>
+                  <td colSpan={4}></td>
                 </tr>
               )}
             </tbody>

@@ -1,4 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { QuantityInput } from "@/components/shared/QuantityInput";
+import { completeLease } from "@/lib/leasePrefill";
+import { calendarDate } from "@/lib/calendarDate";
+import { useEffect, useRef } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -11,6 +14,10 @@ import { CalendarIcon, Building2, Package, DollarSign, FileSignature } from "luc
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 import { SectionCard, FieldGrid, Field , DealTermsOverride } from "@/components/shared";
+import { carryFields, carryRows, type SourceSnapshot } from "@/lib/carryOver";
+import { billToAddress, oneLineAddress, shipToAddress, type CompanyAddressFields } from "@/lib/companyAddress";
+import type { DocumentLineItem } from "@/lib/documentLineItems";
+import { makeModel, quotedPayment, quotedTerm, type LeaseQuote } from "@/lib/leasePrefill";
 
 export interface FMVLeaseEquipmentItem {
   lineItemId: string;
@@ -19,6 +26,7 @@ export interface FMVLeaseEquipmentItem {
   serialNumber: string;
   idNumber: string;
   location: string;
+  fromQuote?: SourceSnapshot;
 }
 
 export interface FMVLeaseFormData {
@@ -44,40 +52,16 @@ export interface FMVLeaseFormData {
   paymentFrequency: string;
   firstPaymentDate: Date | null;
   paymentAmount: string;
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
 }
 
-interface LineItem {
-  id: string;
-  name: string;
-  quantity: number;
-  price: number;
-  description?: string;
-  category?: string;
-  serial?: string;
-  model?: string;
-}
-
-interface Company {
+interface Company extends CompanyAddressFields {
   name?: string;
   phone?: string;
-  deliveryAddress?: string;
-  deliveryAddress2?: string;
-  deliveryCity?: string;
-  deliveryState?: string;
-  deliveryZip?: string;
-  apAddress?: string;
-  apAddress2?: string;
-  apCity?: string;
-  apState?: string;
-  apZip?: string;
-  address?: string;
-  address2?: string;
-  city?: string;
-  state?: string;
-  zip?: string;
 }
 
 interface ServiceAgreementFormData {
@@ -85,19 +69,14 @@ interface ServiceAgreementFormData {
   effectiveDate?: Date | null;
 }
 
-interface QuoteFormData {
-  serviceBaseRate?: number;
-}
-
 interface FMVLeaseFormProps {
   standardTerms?: string;
   formData: FMVLeaseFormData;
   onChange: (data: FMVLeaseFormData) => void;
   company: Company | null;
-  lineItems: LineItem[];
-  savedConfig: FMVLeaseFormData | null;
+  lineItems: DocumentLineItem[];
   serviceAgreementFormData?: ServiceAgreementFormData | null;
-  quoteFormData?: QuoteFormData | null;
+  quoteFormData?: LeaseQuote | null;
 }
 
 const PAYMENT_FREQUENCIES = [
@@ -113,105 +92,19 @@ export function FMVLeaseForm({
   onChange,
   company,
   lineItems,
-  savedConfig,
   serviceAgreementFormData,
   quoteFormData,
 }: FMVLeaseFormProps) {
-  const hasInitializedRef = useRef(false);
-
+  // Fill the lease from the company, quote and service agreement whenever one
+  // of those changes. Fields the rep has edited are left alone.
+  const formRef = useRef(formData);
+  formRef.current = formData;
   useEffect(() => {
-    if (hasInitializedRef.current) return;
-    if (!company && !savedConfig) return;
-
-    const pick = (...vals: Array<string | undefined | null>) => vals.map((v) => (v ?? "").trim()).find(Boolean) || "";
-
-    const buildAddress = (line1?: string | null, line2?: string | null) => {
-      const a1 = (line1 ?? "").trim();
-      const a2 = (line2 ?? "").trim();
-      if (!a1 && !a2) return "";
-      if (a1 && a2) return `${a1}, ${a2}`;
-      return a1 || a2;
-    };
-
-    const fillIfEmpty = (current: string, next: string) => (current?.trim() ? current : next);
-    const base = savedConfig ? { ...formData, ...savedConfig } : { ...formData };
-
-    const equipmentAddress = company
-      ? pick(
-          buildAddress(company.deliveryAddress, company.deliveryAddress2),
-          buildAddress(company.address, company.address2),
-        )
-      : "";
-    const equipmentCity = company ? pick(company.deliveryCity, company.city) : "";
-    const equipmentState = company ? pick(company.deliveryState, company.state) : "";
-
-    const isValidZip = (val: string | undefined | null): boolean => {
-      if (!val) return false;
-      const trimmed = val.trim();
-      if (/^[A-Za-z]{2}$/.test(trimmed)) return false;
-      return trimmed.length > 0;
-    };
-
-    const rawDeliveryZip = company?.deliveryZip?.trim();
-    const rawFallbackZip = company?.zip?.trim();
-    const equipmentZip = isValidZip(rawDeliveryZip)
-      ? rawDeliveryZip ?? ""
-      : isValidZip(rawFallbackZip)
-        ? rawFallbackZip ?? ""
-        : "";
-    const equipmentLocation = [
-      equipmentAddress,
-      [equipmentCity, equipmentState].filter(Boolean).join(", "),
-      equipmentZip,
-    ].filter(Boolean).join(" ");
-
-    const billingAddress = company
-      ? pick(buildAddress(company.apAddress, company.apAddress2), buildAddress(company.address, company.address2))
-      : "";
-    const billingCity = company ? pick(company.apCity, company.city) : "";
-    const billingState = company ? pick(company.apState, company.state) : "";
-    const billingZip = company?.apZip?.trim() || company?.zip?.trim() || "";
-
-    const initialEquipmentItems: FMVLeaseEquipmentItem[] = lineItems.map((item) => {
-      const savedItem = base.equipmentItems?.find((e) => e.lineItemId === item.id);
-      return {
-        lineItemId: item.id,
-        quantity: item.quantity,
-        makeModelDescription: `${item.model || item.name || ""} - ${item.description || ""}`
-          .trim()
-          .replace(/^-\s*/, "")
-          .replace(/\s*-$/, ""),
-        serialNumber: savedItem?.serialNumber || item.serial || "",
-        idNumber: savedItem?.idNumber || "",
-        location: savedItem?.location || equipmentLocation,
-      };
-    });
-
-    const termFromServiceAgreement = serviceAgreementFormData?.contractLengthMonths || "";
-    const effectiveDateFromServiceAgreement = serviceAgreementFormData?.effectiveDate || null;
-    const baseRateFromQuote = quoteFormData?.serviceBaseRate ? String(quoteFormData.serviceBaseRate) : "";
-
-    onChange({
-      ...base,
-      companyLegalName: fillIfEmpty(base.companyLegalName, company?.name || ""),
-      phone: fillIfEmpty(base.phone, company?.phone || ""),
-      billingAddress: fillIfEmpty(base.billingAddress, billingAddress || ""),
-      billingCity: fillIfEmpty(base.billingCity, billingCity),
-      billingState: fillIfEmpty(base.billingState, billingState),
-      billingZip: fillIfEmpty(base.billingZip, billingZip),
-      equipmentAddress: fillIfEmpty(base.equipmentAddress, equipmentAddress || ""),
-      equipmentCity: fillIfEmpty(base.equipmentCity, equipmentCity),
-      equipmentState: fillIfEmpty(base.equipmentState, equipmentState),
-      equipmentZip: fillIfEmpty(base.equipmentZip, equipmentZip),
-      equipmentItems: base.equipmentItems?.length > 0 ? base.equipmentItems : initialEquipmentItems,
-      termInMonths: fillIfEmpty(base.termInMonths, termFromServiceAgreement),
-      paymentFrequency: base.paymentFrequency || "monthly",
-      firstPaymentDate: base.firstPaymentDate || effectiveDateFromServiceAgreement,
-      paymentAmount: fillIfEmpty(base.paymentAmount, baseRateFromQuote),
-    });
-
-    hasInitializedRef.current = true;
-  }, [savedConfig, company, lineItems, serviceAgreementFormData, quoteFormData]);
+    const current = formRef.current;
+    const next = completeLease(current, { company, quote: quoteFormData, agreement: serviceAgreementFormData, items: lineItems });
+    if (next !== current) onChange(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [company, lineItems, serviceAgreementFormData, quoteFormData, formData.termInMonths, formData.paymentFrequency]);
 
   const updateField = (field: keyof FMVLeaseFormData, value: any) => {
     onChange({ ...formData, [field]: value });
@@ -228,6 +121,10 @@ export function FMVLeaseForm({
     if (isNaN(num)) return value;
     return num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
+
+  const quotedTerms = (quoteFormData?.selectedTerms || [])
+    .map((term) => ({ term, payment: quotedPayment(quoteFormData, term) }))
+    .filter((t) => t.payment);
 
   return (
     <div className="space-y-4">
@@ -342,10 +239,7 @@ export function FMVLeaseForm({
                 <div className="grid grid-cols-12 gap-3">
                   <div className="col-span-2 sm:col-span-1">
                     <Label className="text-[12px] font-medium text-foreground/80">Qty</Label>
-                    <Input
-                      type="number"
-                      value={item.quantity}
-                      onChange={(e) => updateEquipmentItem(index, "quantity", parseInt(e.target.value) || 1)}
+                    <QuantityInput value={item.quantity} onValueChange={(n) => updateEquipmentItem(index, "quantity", n)}
                       className="h-8 text-sm text-center mt-1"
                     />
                   </div>
@@ -403,6 +297,28 @@ export function FMVLeaseForm({
                 className="h-9 text-sm"
                 placeholder="e.g., 36"
               />
+              {quotedTerms.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[11px] text-muted-foreground">
+                  <span>Quoted:</span>
+                  {quotedTerms.map(({ term, payment }) => {
+                    const chosen = parseInt(formData.termInMonths, 10) === term;
+                    return (
+                      <button
+                        key={term}
+                        type="button"
+                        aria-pressed={chosen}
+                        onClick={() => updateField("termInMonths", String(term))}
+                        className={cn(
+                          "rounded-full border px-2 py-0.5 hover:border-primary hover:text-foreground",
+                          chosen && "border-primary bg-primary/5 text-foreground font-medium",
+                        )}
+                      >
+                        {term} mo at ${formatCurrency(payment)}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </Field>
             <Field label="Payment Frequency">
               <Select
@@ -441,7 +357,7 @@ export function FMVLeaseForm({
                   <Calendar
                     mode="single"
                     selected={formData.firstPaymentDate || undefined}
-                    onSelect={(date) => updateField("firstPaymentDate", date || null)}
+                    onSelect={(date) => updateField("firstPaymentDate", calendarDate(date))}
                     initialFocus
                     className="pointer-events-auto"
                   />

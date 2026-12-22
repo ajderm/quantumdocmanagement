@@ -269,3 +269,13 @@
     box-shadow: var(--shadow-strong);
   }
 }
+
+/*
+ * PDFs are drawn by html2canvas, which finds a font's baseline with a hidden
+ * test element it adds to <body>. The base styles make images display as
+ * blocks, which moved that test image to its own line, so all PDF text was
+ * drawn a few pixels low and table rules cut through it.
+ */
+body > div[style*="visibility: hidden"] > img {
+  display: inline !important;
+}

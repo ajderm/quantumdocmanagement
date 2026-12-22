@@ -19,6 +19,8 @@ interface SummaryRailProps {
   generating?: boolean;
   canGenerate?: boolean;
   generateLabel?: string;
+  /** Why Generate is off, when it is not about permissions. */
+  generateHint?: string;
   /** Preview handler (secondary). Hidden if omitted. */
   onPreview?: () => void;
   previewLabel?: string;
@@ -41,6 +43,7 @@ export function SummaryRail({
   generating = false,
   canGenerate = true,
   generateLabel = "Generate PDF",
+  generateHint,
   onPreview,
   previewLabel = "Preview",
   autosave = "idle",
@@ -57,7 +60,7 @@ export function SummaryRail({
     >
       <span className="absolute top-0 left-0 right-0 h-[3px] bg-qbs-gold-500" aria-hidden />
       <div className="p-4">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-start justify-between gap-2 mb-3">
           <h3 className="text-[13.5px] font-semibold tracking-tight">{title}</h3>
           <AutosaveChip status={autosave} />
         </div>
@@ -116,7 +119,7 @@ export function SummaryRail({
 
         {!canGenerate && onGenerate && (
           <p className="text-[11px] text-muted-foreground text-center mt-2">
-            Generation is unavailable for this deal stage or role.
+            {generateHint || "Generation is unavailable for this deal stage or role."}
           </p>
         )}
       </div>

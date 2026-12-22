@@ -1,3 +1,5 @@
+import { QuantityInput } from "@/components/shared/QuantityInput";
+import { calendarDate } from "@/lib/calendarDate";
 import { useState, useEffect, useRef } from "react";
 import { SectionCard, FieldGrid, Field, DealTermsOverride } from "@/components/shared";
 import { Switch } from "@/components/ui/switch";
@@ -20,6 +22,11 @@ const PAYMENT_FREQUENCIES = [
   { value: "Annually", label: "Annually" },
 ];
 
+import { carryFields, carryRows, type SourceSnapshot } from "@/lib/carryOver";
+import { oneLineAddress, shipToAddress, type CompanyAddressFields } from "@/lib/companyAddress";
+import { mainUnits, NO_EQUIPMENT, type DocumentLineItem } from "@/lib/documentLineItems";
+import { formatVolume } from "@/lib/serviceAgreement";
+
 export interface InterterritorialEquipmentItem {
   id: string;
   qty: number;
@@ -28,6 +35,7 @@ export interface InterterritorialEquipmentItem {
   price: number;
   cost: number;
   fee: number;
+  fromQuote?: SourceSnapshot;
 }
 
 export interface InterterritorialRemovalItem {
@@ -83,6 +91,10 @@ export interface InterterritorialFormData {
 
   // Removal Equipment
   removalEquipment: InterterritorialRemovalItem[];
+  /** Quote lines the rep took off this form; they are not added back. */
+  excludedItemIds?: string[];
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
@@ -132,20 +144,8 @@ interface ServiceAgreementFormData {
   shipToEmail?: string;
 }
 
-interface LineItem {
-  id: string;
-  name: string;
-  quantity: number;
-  price: number;
-  description?: string;
-  sku?: string;
-  model?: string;
-  category?: string;
-  cost?: number;
-}
-
 interface QuoteFormData {
-  phone?: string;
+  preparedByPhone?: string;
 }
 
 interface InterterritorialFormProps {
@@ -155,10 +155,12 @@ interface InterterritorialFormProps {
   dealerInfo: DealerInfo | null;
   dealerSettings: DealerSettings;
   dealOwner: { firstName?: string; lastName?: string; email?: string } | null;
-  lineItems: LineItem[];
+  company: (CompanyAddressFields & { name?: string; phone?: string }) | null;
+  /** Used when no service agreement names one. */
+  customerContact?: { firstName?: string; lastName?: string; email?: string; phone?: string } | null;
+  lineItems: DocumentLineItem[];
   fmvLeaseFormData: FMVLeaseFormData | null;
   serviceAgreementFormData: ServiceAgreementFormData | null;
-  savedConfig: InterterritorialFormData | null;
   quoteFormData: QuoteFormData | null;
   /**
    * When true, the equipment Cost field is editable (admins only).
@@ -177,118 +179,74 @@ export function InterterritorialForm({
   dealerInfo,
   dealerSettings,
   dealOwner,
+  company,
+  customerContact,
   lineItems,
   fmvLeaseFormData,
   serviceAgreementFormData,
-  savedConfig,
   quoteFormData,
   canEditCost = false,
 }: InterterritorialFormProps) {
-  const hasInitializedRef = useRef(false);
-
-  // Initialize form data from saved config and cross-document data
+  // Fill the form from the dealer account, quote and service agreement whenever
+  // one of those changes. Fields the rep has edited are left alone.
+  const formRef = useRef(formData);
+  formRef.current = formData;
   useEffect(() => {
-    if (hasInitializedRef.current) return;
+    const current = formRef.current;
+    const sa = serviceAgreementFormData;
+    const ship = sa?.shipToAddress?.trim()
+      ? { street: sa.shipToAddress, city: sa.shipToCity || "", state: sa.shipToState || "", zip: sa.shipToZip || "", line1: "", line2: "" }
+      : shipToAddress(company);
+    const unit = mainUnits(lineItems)[0];
+    const rate = sa?.rates ? sa.rates[unit?.id] || Object.values(sa.rates)[0] : null;
+    const includes = [
+      rate?.includesBW ? `${formatVolume(rate.includesBW)} B/W` : "",
+      rate?.includesColor ? `${formatVolume(rate.includesColor)} Color` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
 
-    const fillIfEmpty = (current: string, next: string) => (current?.trim() ? current : next);
-
-    const base = savedConfig ? { ...formData, ...savedConfig } : { ...formData };
-
-    // Build originating dealer address from dealerInfo
-    const originatingAddress = dealerInfo?.address || "";
-
-    // Build customer address from Service Agreement Ship To
-    const customerAddress = serviceAgreementFormData
-      ? `${serviceAgreementFormData.shipToAddress || ""}, ${serviceAgreementFormData.shipToCity || ""}, ${serviceAgreementFormData.shipToState || ""} ${serviceAgreementFormData.shipToZip || ""}`
-          .replace(/^,\s*/, "")
-          .replace(/,\s*,/g, ",")
-          .trim()
-      : "";
-
-    // Initialize equipment items from line items
-    const initialEquipmentItems: InterterritorialEquipmentItem[] = lineItems.map((item) => {
-      const savedItem = base.equipmentItems?.find((e) => e.id === item.id);
-      return {
+    let next = carryFields(current, {
+      originatingName: dealerInfo?.companyName,
+      originatingBillTo: dealerInfo?.address,
+      originatingPhone: quoteFormData?.preparedByPhone || dealerInfo?.phone,
+      originatingAttn: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
+      originatingEmail: dealOwner?.email,
+      originatingCca: dealerSettings.cca_value,
+      customerName: sa?.shipToCompany || company?.name,
+      customerAddress: oneLineAddress(ship),
+      customerPhone: sa?.shipToPhone || customerContact?.phone || company?.phone,
+      customerAttn: sa?.shipToAttn || `${customerContact?.firstName || ""} ${customerContact?.lastName || ""}`.trim(),
+      customerEmail: sa?.shipToEmail || customerContact?.email,
+      serviceBaseCharge: rate?.baseRate,
+      serviceIncludes: includes,
+      serviceOverageBW: rate?.overagesBW,
+      serviceOverageColor: rate?.overagesColor,
+    });
+    const equipmentItems = carryRows<InterterritorialEquipmentItem>(
+      next.equipmentItems,
+      lineItems.filter((item) => !next.excludedItemIds?.includes(item.id)).map((item) => ({
         id: item.id,
-        qty: savedItem?.qty ?? item.quantity,
-        vendorProductCode: savedItem?.vendorProductCode ?? (item.sku || item.model || ""),
-        description: savedItem?.description ?? (item.description || item.name || ""),
-        price: savedItem?.price ?? item.price,
-        cost: savedItem?.cost ?? (item.cost || 0),
-        fee: savedItem?.fee ?? 0,
-      };
-    });
-
-    // Get first service agreement rate for defaults
-    const firstRate = serviceAgreementFormData?.rates ? Object.values(serviceAgreementFormData.rates)[0] : null;
-
-    // Parse requestedInstallDate from saved config (handles string from JSON)
-    let parsedInstallDate: Date | null = null;
-    if (base.requestedInstallDate) {
-      if (typeof base.requestedInstallDate === "string") {
-        parsedInstallDate = new Date(base.requestedInstallDate);
-      } else {
-        parsedInstallDate = base.requestedInstallDate;
-      }
-    }
-
-    onChange({
-      ...base,
-      requestedInstallDate: parsedInstallDate,
-
-      // Originating Dealer - use Quote phone if available
-      originatingName: fillIfEmpty(base.originatingName, dealerInfo?.companyName || ""),
-      originatingBillTo: fillIfEmpty(base.originatingBillTo, originatingAddress),
-      originatingPhone: fillIfEmpty(base.originatingPhone, quoteFormData?.phone || dealerInfo?.phone || ""),
-      originatingAttn: fillIfEmpty(
-        base.originatingAttn,
-        dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
-      ),
-      originatingEmail: fillIfEmpty(base.originatingEmail, dealOwner?.email || ""),
-      originatingCca: fillIfEmpty(base.originatingCca, dealerSettings.cca_value || ""),
-
-      // Installing Dealer - empty by default
-      installingName: base.installingName || "",
-      installingAddress: base.installingAddress || "",
-      installingPhone: base.installingPhone || "",
-      installingAttn: base.installingAttn || "",
-      installingEmail: base.installingEmail || "",
-      installingCca: base.installingCca || "",
-      installingDealerNumber: base.installingDealerNumber || "",
-
-      // Customer Installed To - from Service Agreement Ship To
-      customerName: fillIfEmpty(base.customerName, serviceAgreementFormData?.shipToCompany || ""),
-      customerAddress: fillIfEmpty(base.customerAddress, customerAddress),
-      customerPhone: fillIfEmpty(base.customerPhone, serviceAgreementFormData?.shipToPhone || ""),
-      customerAttn: fillIfEmpty(base.customerAttn, serviceAgreementFormData?.shipToAttn || ""),
-      customerEmail: fillIfEmpty(base.customerEmail, serviceAgreementFormData?.shipToEmail || ""),
-      customerFax: base.customerFax || "",
-
-      // Equipment
-      equipmentItems: base.equipmentItems?.length > 0 ? base.equipmentItems : initialEquipmentItems,
-
-      // Service Agreement
-      serviceBaseCharge: fillIfEmpty(base.serviceBaseCharge, firstRate?.baseRate || ""),
-      serviceIncludes: fillIfEmpty(
-        base.serviceIncludes,
-        [
-          firstRate?.includesBW ? `${firstRate.includesBW} B/W` : "",
-          firstRate?.includesColor ? `${firstRate.includesColor} Color` : "",
-        ]
-          .filter(Boolean)
-          .join(", "),
-      ),
-      serviceOverageBW: fillIfEmpty(base.serviceOverageBW, firstRate?.overagesBW || ""),
-      serviceOverageColor: fillIfEmpty(base.serviceOverageColor, firstRate?.overagesColor || ""),
-      serviceFrequency: base.serviceFrequency || "Monthly",
-      serviceBillTo: fillIfEmpty(base.serviceBillTo, "Originating Dealer"),
-
-      // Removal Equipment
-      removalEquipment: base.removalEquipment || [],
-    });
-
-    hasInitializedRef.current = true;
-  }, [savedConfig, dealerInfo, dealerSettings, dealOwner, lineItems, fmvLeaseFormData, serviceAgreementFormData]);
+        qty: item.quantity,
+        vendorProductCode: item.itemNumber || item.sku || item.model,
+        price: item.price,
+        cost: item.cost,
+        fee: 0,
+        description: item.description || item.name,
+      })),
+      {
+        id: (row) => row.id,
+        aliases: (row) => [lineItems.find((i) => i.id === row.id)?.crmId],
+        follow: ["qty", "vendorProductCode", "price", "cost", "description"],
+        // Rows added by hand never came from the quote.
+        hasUserData: (row) => !!row.fee || !row.fromQuote,
+        emptied: lineItems === NO_EQUIPMENT,
+      },
+    );
+    if (equipmentItems !== next.equipmentItems) next = { ...next, equipmentItems };
+    if (next !== current) onChange(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dealerInfo, dealerSettings, dealOwner, company, customerContact, lineItems, fmvLeaseFormData, serviceAgreementFormData, quoteFormData]);
 
   const updateField = <K extends keyof InterterritorialFormData>(field: K, value: InterterritorialFormData[K]) => {
     onChange({ ...formData, [field]: value });
@@ -331,6 +289,10 @@ export function InterterritorialForm({
     });
   };
 
+  const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  // Cost is per unit, so it counts once for each unit.
+  const totalCost = formData.equipmentItems.reduce((sum, item) => sum + (item.cost || 0) * (item.qty || 0), 0);
+
   const calculateTotalFee = () => {
     return formData.equipmentItems.reduce((sum, item) => sum + (item.fee || 0), 0);
   };
@@ -358,7 +320,7 @@ export function InterterritorialForm({
               <Calendar
                 mode="single"
                 selected={formData.requestedInstallDate || undefined}
-                onSelect={(date) => updateField("requestedInstallDate", date || null)}
+                onSelect={(date) => updateField("requestedInstallDate", calendarDate(date))}
                 initialFocus
                 className="pointer-events-auto"
               />
@@ -576,6 +538,7 @@ export function InterterritorialForm({
                     onChange({
                       ...formData,
                       equipmentItems: formData.equipmentItems.filter((_, i) => i !== index),
+                      excludedItemIds: [...(formData.excludedItemIds || []), item.id],
                     });
                   }}
                 >
@@ -584,14 +547,11 @@ export function InterterritorialForm({
                 <div className="grid grid-cols-12 gap-2 pr-10">
                   <div className="col-span-1">
                     <Label>Qty</Label>
-                    <Input
-                      type="number"
-                      value={item.qty}
-                      onChange={(e) => updateEquipmentItem(index, "qty", parseInt(e.target.value) || 1)}
+                    <QuantityInput value={item.qty} onValueChange={(n) => updateEquipmentItem(index, "qty", n)}
                       className="h-8 text-sm text-center"
                     />
                   </div>
-                  <div className="col-span-3">
+                  <div className="col-span-2">
                     <Label>Vendor Product Code</Label>
                     <Input
                       value={item.vendorProductCode}
@@ -599,7 +559,7 @@ export function InterterritorialForm({
                       className="h-8 text-sm"
                     />
                   </div>
-                  <div className="col-span-4">
+                  <div className="col-span-3">
                     <Label>Description</Label>
                     <Input
                       value={item.description}
@@ -607,8 +567,8 @@ export function InterterritorialForm({
                       className="h-8 text-sm"
                     />
                   </div>
-                  <div className="col-span-1">
-                    <Label>Price</Label>
+                  <div className="col-span-2">
+                    <Label>Price each</Label>
                     <Input
                       type="number"
                       step="0.01"
@@ -617,8 +577,8 @@ export function InterterritorialForm({
                       className="h-8 text-sm"
                     />
                   </div>
-                  <div className="col-span-1">
-                    <Label>Cost</Label>
+                  <div className="col-span-2">
+                    <Label>Cost each</Label>
                     <Input
                       type="number"
                       step="0.01"
@@ -647,14 +607,12 @@ export function InterterritorialForm({
             ))}
             <div className="text-right text-sm pt-2 border-t space-y-0.5">
               <div>
-                Equipment Cost: ${formData.equipmentItems.reduce((sum, item) => sum + (item.cost || 0), 0).toFixed(2)}
+                Equipment Cost: {money(totalCost)}
               </div>
-              <div>Placement Fees: ${calculateTotalFee().toFixed(2)}</div>
+              <div>Placement Fees: {money(calculateTotalFee())}</div>
               <div className="font-semibold border-t pt-1">
-                Total Billed to {formData.originatingName || "Originating Dealer"}: $
-                {(
-                  formData.equipmentItems.reduce((sum, item) => sum + (item.cost || 0), 0) + calculateTotalFee()
-                ).toFixed(2)}
+                Total Billed to {formData.originatingName || "Originating Dealer"}:{" "}
+                {money(totalCost + calculateTotalFee())}
               </div>
             </div>
           </div>
@@ -774,10 +732,7 @@ export function InterterritorialForm({
                   <div className="grid grid-cols-12 gap-2 pr-8">
                     <div className="col-span-2">
                       <Label>Qty</Label>
-                      <Input
-                        type="number"
-                        value={item.qty}
-                        onChange={(e) => updateRemovalEquipment(index, "qty", parseInt(e.target.value) || 1)}
+                      <QuantityInput value={item.qty} onValueChange={(n) => updateRemovalEquipment(index, "qty", n)}
                         className="h-7 text-xs"
                       />
                     </div>

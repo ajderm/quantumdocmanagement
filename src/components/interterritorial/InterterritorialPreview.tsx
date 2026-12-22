@@ -1,3 +1,4 @@
+import { formatMoney } from "@/lib/serviceAgreement";
 import { forwardRef } from 'react';
 import type { InterterritorialFormData } from './InterterritorialForm';
 import { format } from 'date-fns';
@@ -23,7 +24,7 @@ export const InterterritorialPreview = forwardRef<HTMLDivElement, Interterritori
     };
 
     const calculateTotalCost = () => {
-      return formData.equipmentItems.reduce((sum, item) => sum + (item.cost || 0), 0);
+      return formData.equipmentItems.reduce((sum, item) => sum + (item.cost || 0) * (item.qty || 0), 0);
     };
 
     const calculateTotalBilled = () => {
@@ -142,8 +143,8 @@ export const InterterritorialPreview = forwardRef<HTMLDivElement, Interterritori
                 <th className="text-left py-1 w-8">Qty.</th>
                 <th className="text-left py-1 w-28">Vendor Product Code</th>
                 <th className="text-left py-1">Description</th>
-                <th className="text-right py-1 w-16">Price</th>
-                <th className="text-right py-1 w-16">Cost</th>
+                <th className="text-right py-1 w-20">Price ea.</th>
+                <th className="text-right py-1 w-20">Cost ea.</th>
                 <th className="text-right py-1 w-16">Fee</th>
               </tr>
             </thead>
@@ -194,7 +195,7 @@ export const InterterritorialPreview = forwardRef<HTMLDivElement, Interterritori
             <p className="font-bold text-[12px] border-b-2 border-black pb-1 mb-1">SERVICE AGREEMENT</p>
             <table className="w-full text-[12px]">
               <tbody>
-                <tr><td className="font-bold">Base Charge:</td><td>${formData.serviceBaseCharge || '0.00'}</td></tr>
+                <tr><td className="font-bold">Base Charge:</td><td>{parseFloat(formData.serviceBaseCharge) ? formatMoney(formData.serviceBaseCharge) : '$0.00'}</td></tr>
                 <tr><td className="font-bold">Includes:</td><td>{formData.serviceIncludes || '_____'}</td></tr>
                 <tr><td className="font-bold">CPC/Ovg (Black):</td><td>${formData.serviceOverageBW || '0.0000'}</td></tr>
                 <tr><td className="font-bold">CPC/Ovg (Color):</td><td>${formData.serviceOverageColor || '0.0000'}</td></tr>

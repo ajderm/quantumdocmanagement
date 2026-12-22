@@ -26,6 +26,9 @@ interface CommissionPreviewProps {
 
 const fmt = (v: number) => (v ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/** "2026-12-11" as "12/11/2026", read as a calendar date, not a moment in time. */
+const usDate = (value?: string) => (value || "").replace(/^(\d{4})-(\d{2})-(\d{2}).*$/, "$2/$3/$1");
+
 export const CommissionPreview = forwardRef<HTMLDivElement, CommissionPreviewProps>(
   ({ formData, dealerInfo, documentStyles }, ref) => {
     const totalBilled = formData.lineItems.reduce((s, i) => s + i.billed * i.quantity, 0);
@@ -113,7 +116,7 @@ export const CommissionPreview = forwardRef<HTMLDivElement, CommissionPreviewPro
           <div className="font-bold pb-1 mb-2" style={{ borderBottom: `2px solid ${borderColor}` }}>SALE INFO</div>
           <div className="grid grid-cols-[140px_1fr] gap-y-0.5 text-[12px]">
             <span className="font-semibold">Sales Representative</span><span>{formData.salesRepresentative}</span>
-            <span className="font-semibold">Sold On Date</span><span>{formData.soldOnDate}</span>
+            <span className="font-semibold">Sold On Date</span><span>{usDate(formData.soldOnDate)}</span>
             <span className="font-semibold">Customer</span><span>{formData.customer}</span>
             <span className="font-semibold">Order Number</span><span>{formData.orderNumber}</span>
             <span className="font-semibold">Address</span><span>{formData.address}</span>
@@ -197,7 +200,7 @@ export const CommissionPreview = forwardRef<HTMLDivElement, CommissionPreviewPro
                 <div className="flex justify-between"><span>Lease Company</span><span>{formData.leaseCompany}</span></div>
                 <div className="flex justify-between"><span>Term</span><span>{formData.leaseTerm || "-"}</span></div>
                 <div className="flex justify-between"><span>Approval Amount</span><span>${fmt(formData.approvalAmount)}</span></div>
-                <div className="flex justify-between"><span>Approval Date</span><span>{formData.approvalDate}</span></div>
+                <div className="flex justify-between"><span>Approval Date</span><span>{usDate(formData.approvalDate)}</span></div>
                 <div className="flex justify-between"><span>Rate Used</span><span>{formData.rateUsed || "-"}</span></div>
                 <div className="flex justify-between"><span>Lease Payment</span><span>${fmt(formData.leasePayment)}</span></div>
               </div>

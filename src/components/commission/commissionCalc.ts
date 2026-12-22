@@ -100,23 +100,3 @@ export function computeCommissionTotals(formData: CommissionFormData): Commissio
     isNegativeCommission,
   };
 }
-
-/**
- * Map the quote form's line items into commission line items (billed = price,
- * repCost = cost). Mirrors CommissionForm's own quote->commission sync so the
- * quote-page summary and the Commission tab agree on the same figures.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function mapQuoteLineItemsToCommission(quoteLineItems: any[]): CommissionFormData["lineItems"] {
-  return (quoteLineItems || []).map((item: any) => ({
-    id: item.id || `li-${item.model || item.description || "item"}`,
-    quantity: item.quantity || 1,
-    description: `${item.quantity || 1} - ${item.description || item.model || ""}`,
-    billed: item.price || 0,
-    repCost: item.cost || 0,
-    condition: item.condition || "New",
-    dealerSource: item.dealerSource || "",
-    specialPricing: "",
-    machineType: item.machineType || "Color",
-  }));
-}

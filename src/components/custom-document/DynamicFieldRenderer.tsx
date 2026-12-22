@@ -1,3 +1,4 @@
+import { calendarDate } from "@/lib/calendarDate";
 import { useMemo } from 'react';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -71,7 +72,7 @@ export function DynamicFieldRenderer({ field, value, onChange, disabled, allFiel
               </Button>
             </PopoverTrigger>
             <PopoverContent className="w-auto p-0" align="start">
-              <Calendar mode="single" selected={dateValue} onSelect={(date) => date && onChange(date.toISOString())} initialFocus className="pointer-events-auto" />
+              <Calendar mode="single" selected={dateValue} onSelect={(date) => date && onChange(calendarDate(date)!.toISOString())} initialFocus className="pointer-events-auto" />
             </PopoverContent>
           </Popover>
         );

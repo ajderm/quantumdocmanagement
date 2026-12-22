@@ -37,8 +37,14 @@ export function CurrencyInput({ value, onChange, className = '', placeholder, pr
     onChange(parseValue(raw));
   }, [onChange]);
 
-  const handleFocus = useCallback(() => {
+  const handleFocus = useCallback((e: React.FocusEvent<HTMLInputElement>) => {
     setIsFocused(true);
+    // Switching to the raw number drops the browser's selection, so tabbing in
+    // and typing used to append to the old amount instead of replacing it.
+    const input = e.currentTarget;
+    requestAnimationFrame(() => {
+      if (document.activeElement === input) input.select();
+    });
     // On focus, show raw number without formatting so user can edit cleanly
     if (value) {
       setText(String(value));

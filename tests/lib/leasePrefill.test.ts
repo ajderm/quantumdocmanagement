@@ -1,0 +1,20 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { quotedPayment, quotedTerm, makeModel } from '../../src/lib/leasePrefill.ts';
+import { carryRows } from '../../src/lib/carryOver.ts';
+const q = { selectedTerms: [36, 48, 60], calculatedPayments: { 36: 95, 48: 75, 60: 63 }, paymentOverrides: { 48: 80 } };
+test('lease payment comes from the quoted term, override first', () => { assert.equal(quotedPayment(q, '36'), '95.00'); assert.equal(quotedPayment(q, '048'), '80.00'); assert.equal(quotedPayment(q, ''), ''); assert.equal(quotedPayment(q, '24'), ''); });
+test('term', () => { assert.equal(quotedTerm(q, '36'), '36'); assert.equal(quotedTerm(q, '12'), ''); assert.equal(quotedTerm({ selectedTerms: [60] }, '12'), '60'); assert.equal(quotedTerm(null, '12'), '12'); });
+test('make and model are not repeated', () => assert.equal(makeModel({ model: 'C5140', description: 'C5140' }), 'C5140'));
+type Row = { lineItemId: string; quantity: number; makeModelDescription: string; serialNumber: string; fromQuote?: Record<string, string> };
+const opts = { id: (r: Row) => r.lineItemId, follow: ['quantity', 'makeModelDescription'] as any, hasUserData: (r: Row) => !!r.serialNumber };
+const row = (id: string, quantity: number, m: string, s = ''): Row => ({ lineItemId: id, quantity, makeModelDescription: m, serialNumber: s });
+test('rows follow the quote but keep what was typed', () => {
+  let rows = carryRows<Row>([], [row('a', 1, 'C5140'), row('b', 1, 'Finisher')], opts);
+  rows = rows.map((r) => (r.lineItemId === 'a' ? { ...r, serialNumber: 'S1', makeModelDescription: 'C5140 demo' } : r));
+  rows = carryRows<Row>(rows, [row('a', 2, 'C5140'), row('c', 1, 'Fax')], opts);
+  assert.deepEqual(rows.map((r) => [r.lineItemId, r.quantity, r.makeModelDescription, r.serialNumber]), [['a', 2, 'C5140 demo', 'S1'], ['c', 1, 'Fax', '']]);
+  assert.equal(carryRows<Row>(rows, [row('a', 2, 'C5140'), row('c', 1, 'Fax')], opts), rows);
+});
+test('a removed line with a serial on it is kept', () => { const rows = carryRows<Row>([row('old', 1, 'X', 'S9')], [row('a', 1, 'Y')], opts); assert.deepEqual(rows.map((r) => r.lineItemId), ['a', 'old']); });
+test('rows saved under HubSpot ids are recognised by name', () => { const rows = carryRows<Row>([row('376', 1, 'C5140', 'S1')], [row('hs-1', 1, 'C5140')], opts); assert.deepEqual(rows.map((r) => [r.lineItemId, r.serialNumber]), [['hs-1', 'S1']]); });

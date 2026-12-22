@@ -10,6 +10,9 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Plus, Trash2 } from "lucide-react";
 import { format } from "date-fns";
+import { carryFields, carryRows, type SourceSnapshot } from "@/lib/carryOver";
+import { billToAddress, cityStateZip, shipToAddress, type CompanyAddressFields } from "@/lib/companyAddress";
+import type { DocumentLineItem } from "@/lib/documentLineItems";
 
 export interface RelocationEquipmentItem {
   id: string;
@@ -19,6 +22,7 @@ export interface RelocationEquipmentItem {
   networkPrint: boolean;
   scan: boolean;
   notes: string;
+  fromQuote?: SourceSnapshot;
 }
 
 export interface RelocationFormData {
@@ -73,6 +77,10 @@ export interface RelocationFormData {
 
   // Equipment (up to 20 items)
   equipmentItems: RelocationEquipmentItem[];
+  /** Quote lines the rep took off this request. */
+  excludedItemIds?: string[];
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
@@ -119,6 +127,61 @@ export const getDefaultRelocationFormData = (): RelocationFormData => ({
   equipmentItems: [],
 });
 
+interface Person { firstName?: string; lastName?: string; phone?: string; email?: string }
+
+/** Fill the request from the company, contacts and quote; edits are kept. */
+export function completeRelocation(
+  form: RelocationFormData,
+  src: {
+    company?: (CompanyAddressFields & { name?: string }) | null;
+    dealOwner?: Person | null;
+    shippingContact?: Person | null;
+    apContact?: Person | null;
+    items: DocumentLineItem[];
+  },
+): RelocationFormData {
+  const bill = billToAddress(src.company);
+  const ship = shipToAddress(src.company);
+  const name = (p?: Person | null) => `${p?.firstName || ""} ${p?.lastName || ""}`.trim();
+  const next = carryFields(form, {
+    companyName: src.company?.name,
+    submittedBy: name(src.dealOwner),
+    billToAddress: bill.street,
+    billToCityStZip: cityStateZip(bill.city, bill.state, bill.zip),
+    billToPhone: src.apContact?.phone,
+    billToEmail: src.apContact?.email,
+    currentCompanyName: src.company?.name,
+    currentAddress: ship.street,
+    currentCity: ship.city,
+    currentState: ship.state,
+    currentZip: ship.zip,
+    currentContact: name(src.shippingContact),
+    currentPhone: src.shippingContact?.phone,
+    currentEmail: src.shippingContact?.email,
+  });
+  const equipmentItems = carryRows<RelocationEquipmentItem>(
+    next.equipmentItems,
+    src.items.filter((i) => !next.excludedItemIds?.includes(i.id)).slice(0, 20).map((i) => ({
+      id: i.id,
+      makeModel: i.quantity > 1 ? `${i.quantity} x ${i.name}` : i.name,
+      serialNumber: i.serial,
+      equipmentId: i.equipmentId,
+      networkPrint: false,
+      scan: false,
+      notes: "",
+    })),
+    {
+      id: (row) => row.id,
+      aliases: (row) => [src.items.find((i) => i.id === row.id)?.crmId],
+      follow: ["serialNumber", "equipmentId", "makeModel"],
+      // Rows added by hand never came from the quote.
+      hasUserData: (row) => !row.fromQuote || row.networkPrint || row.scan || !!row.notes,
+      emptied: true,
+    },
+  );
+  return equipmentItems === next.equipmentItems ? next : { ...next, equipmentItems };
+}
+
 interface RelocationFormProps {
   formData: RelocationFormData;
   onChange: (data: RelocationFormData) => void;
@@ -149,10 +212,11 @@ const RelocationForm: React.FC<RelocationFormProps> = ({ formData, onChange }) =
   };
 
   const removeEquipmentItem = (id: string) => {
-    updateField(
-      "equipmentItems",
-      formData.equipmentItems.filter((item) => item.id !== id),
-    );
+    onChange({
+      ...formData,
+      equipmentItems: formData.equipmentItems.filter((item) => item.id !== id),
+      excludedItemIds: [...(formData.excludedItemIds || []), id],
+    });
   };
 
   return (
@@ -274,8 +338,8 @@ const RelocationForm: React.FC<RelocationFormProps> = ({ formData, onChange }) =
                   onChange={(e) => updateField("currentAddress", e.target.value)}
                 />
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="col-span-2">
                   <Label htmlFor="currentCity">City</Label>
                   <Input
                     id="currentCity"
@@ -411,8 +475,8 @@ const RelocationForm: React.FC<RelocationFormProps> = ({ formData, onChange }) =
                   onChange={(e) => updateField("destAddress", e.target.value)}
                 />
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="col-span-2">
                   <Label htmlFor="destCity">City</Label>
                   <Input
                     id="destCity"
@@ -554,7 +618,7 @@ const RelocationForm: React.FC<RelocationFormProps> = ({ formData, onChange }) =
         ) : (
           <div className="space-y-4">
             {/* Header Row */}
-            <div className="grid grid-cols-[1fr_1fr_1fr_80px_80px_1fr_40px] gap-2 text-xs font-semibold text-muted-foreground pb-2 border-b">
+            <div className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.8fr)_60px_50px_minmax(0,1.2fr)_36px] gap-2 text-xs font-semibold text-muted-foreground pb-2 border-b">
               <div>Make/Model #</div>
               <div>Serial #</div>
               <div>ID #</div>
@@ -566,7 +630,7 @@ const RelocationForm: React.FC<RelocationFormProps> = ({ formData, onChange }) =
 
             {/* Equipment Rows */}
             {formData.equipmentItems.map((item) => (
-              <div key={item.id} className="grid grid-cols-[1fr_1fr_1fr_80px_80px_1fr_40px] gap-2 items-center">
+              <div key={item.id} className="grid grid-cols-[minmax(0,2.2fr)_minmax(0,1fr)_minmax(0,0.8fr)_60px_50px_minmax(0,1.2fr)_36px] gap-2 items-center">
                 <Input
                   value={item.makeModel}
                   onChange={(e) => updateEquipmentItem(item.id, "makeModel", e.target.value)}

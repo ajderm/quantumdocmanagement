@@ -1,3 +1,4 @@
+import { cityStateZip } from "@/lib/companyAddress";
 import { forwardRef } from "react";
 import { format } from "date-fns";
 import { FMVLeaseFormData } from "./FMVLeaseForm";
@@ -116,9 +117,7 @@ export const FMVLeasePreview = forwardRef<HTMLDivElement, FMVLeasePreviewProps>(
                   {formData.billingAddress || "-"}
                   {(formData.billingCity || formData.billingState || formData.billingZip) && (
                     <span>
-                      , {[formData.billingCity, formData.billingState, formData.billingZip]
-                        .filter(Boolean)
-                        .join(", ")}
+                      , {cityStateZip(formData.billingCity, formData.billingState, formData.billingZip)}
                     </span>
                   )}
                 </td>
@@ -127,9 +126,7 @@ export const FMVLeasePreview = forwardRef<HTMLDivElement, FMVLeasePreviewProps>(
                   {formData.equipmentAddress || "-"}
                   {(formData.equipmentCity || formData.equipmentState || formData.equipmentZip) && (
                     <span>
-                      , {[formData.equipmentCity, formData.equipmentState, formData.equipmentZip]
-                        .filter(Boolean)
-                        .join(", ")}
+                      , {cityStateZip(formData.equipmentCity, formData.equipmentState, formData.equipmentZip)}
                     </span>
                   )}
                 </td>

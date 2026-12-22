@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { calendarDate } from "@/lib/calendarDate";
+import { useState, useEffect, useMemo } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -13,6 +14,12 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SectionCard, FieldGrid, Field } from "@/components/shared";
 import { Badge } from "@/components/ui/badge";
+
+import { carryFields, type SourceSnapshot } from "@/lib/carryOver";
+import { cityStateZip, oneLineAddress, shipToAddress, type CompanyAddressFields } from "@/lib/companyAddress";
+import { mainUnits, type DocumentLineItem } from "@/lib/documentLineItems";
+import { makeModel } from "@/lib/leasePrefill";
+import { reviveDate } from "@/lib/serviceAgreement";
 
 export interface LeaseFundingFormData {
   selectedLineItemId: string;
@@ -30,41 +37,15 @@ export interface LeaseFundingFormData {
   rate: string;
   invoiceFundingAmount: string;
   invoiceFundingAmountOverridden: boolean;
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
 }
 
-interface LineItem {
-  id: string;
-  name: string;
-  quantity: number;
-  price: number;
-  description?: string;
-  category?: string;
-  serial?: string;
-  model?: string;
-}
-
-interface Deal {
-  hsObjectId: string;
-  dealName: string;
-  stage: string;
-  amount?: number;
-}
-
-interface Company {
+interface Company extends CompanyAddressFields {
   name?: string;
-  deliveryAddress?: string;
-  deliveryAddress2?: string;
-  deliveryCity?: string;
-  deliveryState?: string;
-  deliveryZip?: string;
-  address?: string;
-  address2?: string;
-  city?: string;
-  state?: string;
-  zip?: string;
 }
 
 interface DealOwner {
@@ -83,20 +64,21 @@ interface FMVLeaseFormData {
 }
 
 interface LeaseFundingFormProps {
-  deal: Deal | null;
   company: Company | null;
-  lineItems: LineItem[];
+  lineItems: DocumentLineItem[];
   dealOwner: DealOwner | null;
   fmvLeaseFormData: FMVLeaseFormData | null;
   portalId?: string;
   onFormChange: (data: LeaseFundingFormData) => void;
-  onLineItemSwitch: (newLineItemId: string, currentFormData: LeaseFundingFormData) => void;
-  savedConfig?: LeaseFundingFormData;
+  /** Every funding form of this deal by unit id, including unsaved edits. */
+  sheets: Record<string, LeaseFundingFormData>;
+  /** Unit that was open last, so coming back to the tab reopens it. */
+  initialUnitId?: string;
 }
 
 interface ExpandedLineItem {
   id: string;
-  originalItem: LineItem;
+  originalItem: DocumentLineItem;
   instanceIndex: number;
   totalInstances: number;
   displayName: string;
@@ -109,90 +91,83 @@ const LEASE_TYPES = [
 ];
 
 export function LeaseFundingForm({
-  deal,
   company,
   lineItems,
   dealOwner,
   fmvLeaseFormData,
   portalId,
   onFormChange,
-  onLineItemSwitch,
-  savedConfig,
+  sheets,
+  initialUnitId,
 }: LeaseFundingFormProps) {
-  const hasInitializedRef = useRef(false);
   const [leasingCompanies, setLeasingCompanies] = useState<string[]>([]);
   const [loadingCompanies, setLoadingCompanies] = useState(false);
 
-  const createInitialFormData = (lineItemId?: string, lineItem?: LineItem): LeaseFundingFormData => {
-    const buildAddress = (c: Company | null) => {
-      if (!c) return "";
-      const addr = c.deliveryAddress || c.address || "";
-      const addr2 = c.deliveryAddress2 || c.address2 || "";
-      const city = c.deliveryCity || c.city || "";
-      const state = c.deliveryState || c.state || "";
-      const zip = c.deliveryZip || c.zip || "";
-      const parts = [addr, addr2].filter(Boolean).join(", ");
-      const cityStateZip = [city, state, zip].filter(Boolean).join(", ");
-      return [parts, cityStateZip].filter(Boolean).join(", ");
-    };
+  const expandedLineItems = useMemo((): ExpandedLineItem[] => {
+    return mainUnits(lineItems).flatMap((item) => {
+      const qty = Math.max(1, item.quantity || 1);
+      return Array.from({ length: qty }, (_, i) => ({
+        id: `${item.id}_${i}`,
+        originalItem: item,
+        instanceIndex: i,
+        totalInstances: qty,
+        displayName: qty > 1 ? `${item.name} (${i + 1} of ${qty})` : item.name,
+      }));
+    });
+  }, [lineItems]);
 
-    return {
-      selectedLineItemId: lineItemId || "",
-      date: new Date(),
-      customerName: fmvLeaseFormData?.companyLegalName || company?.name || "",
-      locationBranch: fmvLeaseFormData
-        ? [
-            fmvLeaseFormData.equipmentAddress,
-            fmvLeaseFormData.equipmentCity,
-            fmvLeaseFormData.equipmentState,
-            fmvLeaseFormData.equipmentZip,
-          ]
-            .filter(Boolean)
-            .join(", ")
-        : buildAddress(company),
+  /** Fill a unit's form from the lease, company and quote; edits are kept. */
+  const complete = (form: LeaseFundingFormData, unit: ExpandedLineItem): LeaseFundingFormData => {
+    const lease = fmvLeaseFormData;
+    const location = lease?.equipmentAddress?.trim()
+      ? [
+          lease.equipmentAddress,
+          cityStateZip(lease.equipmentCity, lease.equipmentState, lease.equipmentZip),
+        ]
+          .filter(Boolean)
+          .join(", ")
+      : oneLineAddress(shipToAddress(company));
+    return carryFields(form, {
+      customerName: lease?.companyLegalName || company?.name,
+      locationBranch: location,
       salesRepresentative: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
-      equipmentMakeModel: lineItem
-        ? `${lineItem.model || lineItem.name || ""} - ${lineItem.description || ""}`
-            .trim()
-            .replace(/^-\s*/, "")
-            .replace(/\s*-$/, "")
-        : "",
-      idNumber: "",
-      serialNumber: lineItem?.serial || "",
-      leaseVendor: "",
-      leaseType: "FMV",
-      termLength: fmvLeaseFormData?.termInMonths || "",
-      monthlyPayment: fmvLeaseFormData?.paymentAmount || "",
-      rate: "",
-      invoiceFundingAmount: "",
-      invoiceFundingAmountOverridden: false,
-    };
+      equipmentMakeModel: makeModel(unit.originalItem),
+      serialNumber:
+        unit.originalItem.unitSerials?.[unit.instanceIndex] ?? (unit.totalInstances === 1 ? unit.originalItem.serial : ""),
+      termLength: lease?.termInMonths,
+      monthlyPayment: lease?.paymentAmount,
+    });
   };
 
-  const [formData, setFormData] = useState<LeaseFundingFormData>(() => createInitialFormData());
+  const openUnit = (unit: ExpandedLineItem, from?: LeaseFundingFormData): LeaseFundingFormData => {
+    const item = unit.originalItem;
+    const saved = sheets[unit.id] || (item.crmId ? sheets[`${item.crmId}_${unit.instanceIndex}`] : undefined);
+    const base: LeaseFundingFormData = {
+      date: calendarDate(new Date()),
+      customerName: "",
+      locationBranch: "",
+      salesRepresentative: "",
+      equipmentMakeModel: "",
+      idNumber: "",
+      serialNumber: "",
+      leaseVendor: from?.leaseVendor || "",
+      leaseType: from?.leaseType || "FMV",
+      termLength: "",
+      monthlyPayment: "",
+      rate: from?.rate || "",
+      invoiceFundingAmount: "",
+      invoiceFundingAmountOverridden: false,
+      ...(saved || {}),
+      selectedLineItemId: unit.id,
+    };
+    base.date = reviveDate(base.date);
+    return complete(base, unit);
+  };
 
-  const expandedLineItems = useMemo((): ExpandedLineItem[] => {
-    const hardwareItems = lineItems.filter((item) => item.category?.toLowerCase() === "hardware" || !item.category);
-
-    const result: ExpandedLineItem[] = [];
-    hardwareItems.forEach((item) => {
-      const qty = Math.max(1, item.quantity || 1);
-      for (let i = 0; i < qty; i++) {
-        const displayName =
-          qty > 1
-            ? `${item.model || item.name || "Hardware"} (${i + 1} of ${qty})`
-            : item.model || item.name || "Hardware";
-        result.push({
-          id: `${item.id}_${i}`,
-          originalItem: item,
-          instanceIndex: i,
-          totalInstances: qty,
-          displayName,
-        });
-      }
-    });
-    return result;
-  }, [lineItems]);
+  const [formData, setFormData] = useState<LeaseFundingFormData | null>(() => {
+    const first = expandedLineItems.find((u) => u.id === initialUnitId) || expandedLineItems[0];
+    return first ? openUnit(first) : null;
+  });
 
   useEffect(() => {
     const fetchLeasingCompanies = async () => {
@@ -222,75 +197,57 @@ export function LeaseFundingForm({
     fetchLeasingCompanies();
   }, [portalId]);
 
+  // Equipment can arrive after this tab opens; later changes are followed.
   useEffect(() => {
-    if (hasInitializedRef.current) return;
-    if (!expandedLineItems.length) return;
+    if (expandedLineItems.length === 0) return;
+    setFormData((prev) => {
+      const unit = expandedLineItems.find((u) => u.id === prev?.selectedLineItemId);
+      return prev && unit ? complete(prev, unit) : openUnit(expandedLineItems[0]);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expandedLineItems, fmvLeaseFormData, company, dealOwner]);
 
-    if (savedConfig?.selectedLineItemId) {
-      setFormData(savedConfig);
-      onFormChange(savedConfig);
-      hasInitializedRef.current = true;
-      return;
-    }
-
-    const firstItem = expandedLineItems[0];
-    const initial = createInitialFormData(firstItem.id, firstItem.originalItem);
-    setFormData(initial);
-    onFormChange(initial);
-    hasInitializedRef.current = true;
-  }, [savedConfig, expandedLineItems, fmvLeaseFormData, company, dealOwner]);
-
+  // Funding amount = payment / rate factor, until it is typed by hand.
   useEffect(() => {
-    if (savedConfig && savedConfig.selectedLineItemId === formData.selectedLineItemId) {
-      if (JSON.stringify(savedConfig) !== JSON.stringify(formData)) {
-        setFormData(savedConfig);
-      }
-    }
-  }, [savedConfig]);
-
-  useEffect(() => {
-    if (formData.invoiceFundingAmountOverridden) return;
-
-    const payment = parseFloat(formData.monthlyPayment.replace(/[^0-9.]/g, "")) || 0;
+    if (!formData || formData.invoiceFundingAmountOverridden) return;
+    const payment = parseFloat((formData.monthlyPayment || "").replace(/[^0-9.]/g, "")) || 0;
     const rate = parseFloat(formData.rate) || 0;
-
-    if (payment > 0 && rate > 0) {
-      const calculated = payment / rate;
-      setFormData((prev) => ({
-        ...prev,
-        invoiceFundingAmount: calculated.toFixed(2),
-      }));
+    if (payment <= 0 || rate <= 0) return;
+    const amount = (payment / rate).toFixed(2);
+    if (amount !== formData.invoiceFundingAmount) {
+      setFormData((prev) => prev && { ...prev, invoiceFundingAmount: amount });
     }
-  }, [formData.monthlyPayment, formData.rate, formData.invoiceFundingAmountOverridden]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formData?.monthlyPayment, formData?.rate, formData?.invoiceFundingAmountOverridden]);
 
   useEffect(() => {
-    if (hasInitializedRef.current) {
-      onFormChange(formData);
-    }
+    if (formData) onFormChange(formData);
   }, [formData, onFormChange]);
 
   const updateField = (field: keyof LeaseFundingFormData, value: any) => {
-    if (field === "invoiceFundingAmount") {
-      setFormData((prev) => ({
-        ...prev,
-        [field]: value,
-        invoiceFundingAmountOverridden: true,
-      }));
-    } else {
-      setFormData((prev) => ({ ...prev, [field]: value }));
-    }
+    setFormData(
+      (prev) =>
+        prev && {
+          ...prev,
+          [field]: value,
+          ...(field === "invoiceFundingAmount" ? { invoiceFundingAmountOverridden: true } : {}),
+        },
+    );
   };
 
-  const handleLineItemChange = (newLineItemId: string) => {
-    if (newLineItemId === formData.selectedLineItemId) return;
-    onLineItemSwitch(newLineItemId, formData);
-
-    const newExpanded = expandedLineItems.find((item) => item.id === newLineItemId);
-    if (!newExpanded) return;
-
-    const newFormData = createInitialFormData(newLineItemId, newExpanded.originalItem);
-    setFormData(newFormData);
+  // The form being left is already in `sheets` and queued under its own id.
+  const handleLineItemChange = (unitId: string) => {
+    const unit = expandedLineItems.find((u) => u.id === unitId);
+    if (unit) setFormData((prev) => openUnit(unit, prev || undefined));
   };
+
+  if (!formData) {
+    return (
+      <SectionCard title="Equipment" icon={Package}>
+        <p className="text-sm text-muted-foreground">Add equipment on the Quote tab first.</p>
+      </SectionCard>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -343,7 +300,7 @@ export function LeaseFundingForm({
                   <Calendar
                     mode="single"
                     selected={formData.date || undefined}
-                    onSelect={(date) => updateField("date", date || null)}
+                    onSelect={(date) => updateField("date", calendarDate(date))}
                     initialFocus
                     className="pointer-events-auto"
                   />

@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Input } from "@/components/ui/input";
+import { QuantityInput } from "@/components/shared/QuantityInput";
 import { CurrencyInput } from "@/components/ui/currency-input";
 import { Label } from "@/components/ui/label";
 import { Slider } from "@/components/ui/slider";
@@ -40,6 +41,8 @@ import {
   buyoutFromQuoteConfig,
 } from "@/lib/pricing";
 import { SectionCard, FieldGrid, Field, EmptyState, DealTermsOverride, FromHubSpotPill } from "@/components/shared";
+import { carryFields, type SourceSnapshot } from "@/lib/carryOver";
+import { rememberRepPhone, rememberedRepPhone } from "@/lib/repPhone";
 
 export interface QuoteLineItem {
   id: string;
@@ -77,6 +80,8 @@ export interface QuoteFormData {
   overrideTermsText?: string;
   /** Dealer location selected for this deal's paperwork; absent means resolved automatically. */
   branchOverrideCode?: string | null;
+  /** HubSpot values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   quoteNumber: string;
   quoteDate: string;
   preparedBy: string;
@@ -90,6 +95,8 @@ export interface QuoteFormData {
   zip: string;
   phone: string;
   lineItems: QuoteLineItem[];
+  /** Every line was deleted on purpose; HubSpot's copy must not refill it. */
+  itemsCleared?: boolean;
   retailPrice: number;
   cashDiscountPercent?: number;
   cashDiscount?: number;
@@ -140,6 +147,13 @@ export interface QuoteFormData {
   termsCustomText?: string;
 }
 
+export interface QuotePatch {
+  rev: number;
+  quoteNumber?: string;
+  /** HubSpot product ids created for hand-typed lines, by line id. */
+  productIds?: Record<string, string>;
+}
+
 interface QuoteFormProps {
   standardTerms?: string;
   deal: any;
@@ -150,6 +164,10 @@ interface QuoteFormProps {
   onFormChange: (data: QuoteFormData) => void;
   portalId?: string;
   savedConfig?: QuoteFormData;
+  /** A restored version or loaded template, replacing the open quote. */
+  replacement?: { rev: number; config: QuoteFormData } | null;
+  /** Values set outside the form after a save. */
+  patch?: QuotePatch | null;
   formCustomization?: FormCustomizationConfig;
   /** Portal-configured default lease terms (Admin → backend). When enabled, new
    *  quotes pre-select these terms if the chosen funder offers them. */
@@ -237,7 +255,9 @@ export function QuoteForm({
   dealOwner,
   onFormChange,
   portalId,
-  savedConfig,
+  savedConfig: configAtOpen,
+  replacement,
+  patch,
   formCustomization,
   defaultTerms,
   documentLabel,
@@ -246,6 +266,9 @@ export function QuoteForm({
   branchOverrideCode,
 }: QuoteFormProps) {
   const hasInitializedRef = useRef(false);
+  // The quote as it was when this tab opened. The form owns its state from
+  // then on, so a finished autosave can never write over newer typing.
+  const [savedConfig, setSavedConfig] = useState(configAtOpen);
   const savedConfigRef = useRef(savedConfig);
   // The portal's name for this document, for anything user-facing.
   const docName = documentLabel?.trim() || "Quote";
@@ -797,6 +820,17 @@ export function QuoteForm({
   // Calculate total buyout (for display)
   const totalBuyout = totalBuyoutForCalc;
 
+  /** Refill the free-text money inputs, clearing any the config leaves at 0. */
+  const restoreInputTexts = (config: QuoteFormData) => {
+    const show = (v: unknown) => (Number(v) > 0 ? String(v) : "");
+    setOverageBWText(show(config.overageBWRate));
+    setOverageColorText(show(config.overageColorRate));
+    setBuyoutFinancingText(show(config.buyoutFinancingAmount));
+    setEarlyTerminationFeeText(show(config.earlyTerminationFee));
+    setReturnShippingText(show(config.returnShipping));
+    setPaymentAmountText(show(config.paymentAmount));
+  };
+
   useEffect(() => {
     if (hasInitializedRef.current) return;
 
@@ -838,13 +872,27 @@ export function QuoteForm({
       retailPrice: dealAmount,
     };
 
+    const crmSources = {
+      preparedBy: hubspotData.preparedBy,
+      preparedByEmail: hubspotData.preparedByEmail,
+      preparedByPhone: hubspotData.preparedByPhone || rememberedRepPhone(portalId, hubspotData.preparedByEmail),
+      companyName: hubspotData.companyName,
+      address: hubspotData.address,
+      address2: hubspotData.address2,
+      city: hubspotData.city,
+      state: hubspotData.state,
+      zip: hubspotData.zip,
+      phone: hubspotData.phone,
+    };
+
     // If we have saved config, merge it with HubSpot data
     if (savedConfig) {
       // Use saved retailPrice if available, otherwise fall back to HubSpot deal amount
-      const retailPriceToUse = savedConfig.retailPrice || hubspotData.retailPrice;
+      const cleared = !!savedConfig.itemsCleared && !savedConfig.lineItems?.length;
+      const retailPriceToUse = cleared ? 0 : savedConfig.retailPrice || hubspotData.retailPrice;
       // Use saved line items directly — don't merge by index with HubSpot items
       // since versions may have completely different line items
-      const savedLineItems = (savedConfig.lineItems?.length > 0 ? savedConfig.lineItems : hubspotData.lineItems).map(
+      const savedLineItems = (savedConfig.lineItems?.length > 0 || cleared ? savedConfig.lineItems : hubspotData.lineItems).map(
         (item: any) => {
           const freshItem = hubspotData.lineItems.find((hi: any) => hi.id === item.id);
           return {
@@ -858,34 +906,31 @@ export function QuoteForm({
           };
         },
       );
-      setFormData((prev) => ({
-        ...prev,
-        ...savedConfig,
-        // Override with fresh HubSpot data for CRM-identity fields EXCEPT quoteNumber
-        // (quoteNumber is managed by versioning system now)
-        quoteNumber: savedConfig.quoteNumber || hubspotData.quoteNumber,
-        preparedBy: hubspotData.preparedBy || savedConfig.preparedBy,
-        preparedByEmail: hubspotData.preparedByEmail || savedConfig.preparedByEmail,
-        preparedByPhone: hubspotData.preparedByPhone || savedConfig.preparedByPhone,
-        companyName: hubspotData.companyName || savedConfig.companyName,
-        address: hubspotData.address || savedConfig.address,
-        address2: hubspotData.address2 || savedConfig.address2,
-        city: hubspotData.city || savedConfig.city,
-        state: hubspotData.state || savedConfig.state,
-        zip: hubspotData.zip || savedConfig.zip,
-        phone: hubspotData.phone || savedConfig.phone,
-        lineItems: savedLineItems,
-        retailPrice: retailPriceToUse,
-        calculatedPayments: savedConfig.calculatedPayments || {},
-      }));
+      // Customer and rep details follow HubSpot until they are edited here.
+      // Quotes saved before edits were tracked take HubSpot's values once.
+      const tracked: QuoteFormData = { ...savedConfig };
+      if (!tracked.sources) {
+        (Object.keys(crmSources) as (keyof typeof crmSources)[]).forEach((k) => {
+          if (crmSources[k]) tracked[k] = crmSources[k];
+        });
+      }
+      setFormData((prev) =>
+        carryFields(
+          {
+            ...prev,
+            ...tracked,
+            // The quote number is managed by versioning.
+            quoteNumber: savedConfig.quoteNumber || hubspotData.quoteNumber,
+            lineItems: savedLineItems,
+            retailPrice: retailPriceToUse,
+            calculatedPayments: savedConfig.calculatedPayments || {},
+          },
+          crmSources,
+        ),
+      );
 
       // Also restore text states for inputs
-      if (savedConfig.overageBWRate > 0) setOverageBWText(String(savedConfig.overageBWRate));
-      if (savedConfig.overageColorRate > 0) setOverageColorText(String(savedConfig.overageColorRate));
-      if (savedConfig.buyoutFinancingAmount > 0) setBuyoutFinancingText(String(savedConfig.buyoutFinancingAmount));
-      if (savedConfig.earlyTerminationFee > 0) setEarlyTerminationFeeText(String(savedConfig.earlyTerminationFee));
-      if (savedConfig.returnShipping > 0) setReturnShippingText(String(savedConfig.returnShipping));
-      if (savedConfig.paymentAmount > 0) setPaymentAmountText(String(savedConfig.paymentAmount));
+      restoreInputTexts(savedConfig);
 
       // Restore per-term payment/rate override input text so saved overrides
       // stay visibly populated after reload (Addendum A1). formData.paymentOverrides
@@ -904,67 +949,64 @@ export function QuoteForm({
       });
       if (Object.keys(rateTexts).length) setRateOverrideTexts(rateTexts);
     } else {
-      setFormData((prev) => ({
-        ...prev,
-        ...hubspotData,
-      }));
+      setFormData((prev) => carryFields({ ...prev, quoteNumber: hubspotData.quoteNumber, lineItems: hubspotData.lineItems, retailPrice: hubspotData.retailPrice }, crmSources));
     }
 
     hasInitializedRef.current = true;
   }, [deal, company, dealOwner, lineItems, savedConfig]);
 
-  // Apply savedConfig changes AFTER initialization (template loads, version restores)
-  // The init useEffect above only runs once (hasInitializedRef guard), so subsequent
-  // savedConfig changes (from loadQuoteTemplate/restoreQuoteVersion) need this effect.
-  const prevSavedConfigRef = useRef<string | null>(null);
+  // A restored version or loaded template replaces the open quote. The deal's
+  // own customer and rep details stay.
+  const appliedReplacementRef = useRef(replacement?.rev ?? 0);
   useEffect(() => {
-    if (!hasInitializedRef.current || !savedConfig) return;
-
-    const configKey = JSON.stringify(savedConfig.lineItems?.map((li: any) => li.id));
-    // Skip if this is the same savedConfig we already applied
-    if (prevSavedConfigRef.current === configKey) return;
-    prevSavedConfigRef.current = configKey;
-
-    // Apply the full savedConfig to internal formData
-    const savedLineItems = (savedConfig.lineItems?.length > 0 ? savedConfig.lineItems : formData.lineItems).map(
-      (item: any) => ({
+    if (!replacement || replacement.rev === appliedReplacementRef.current) return;
+    appliedReplacementRef.current = replacement.rev;
+    const config = replacement.config;
+    setSavedConfig(config);
+    savedConfigRef.current = config;
+    setFormData((prev) => ({
+      ...prev,
+      ...config,
+      lineItems: (config.lineItems?.length > 0 ? config.lineItems : prev.lineItems).map((item) => ({
         ...item,
         cost: item.cost ?? 0,
         markupPercent: item.markupPercent ?? 0,
         msrp: item.msrp ?? item.price ?? 0,
         dealerSource: item.dealerSource || "",
         location: item.location ?? equipmentLocationDefault ?? "",
-      }),
-    );
-
-    setFormData((prev) => ({
-      ...prev,
-      ...savedConfig,
-      lineItems: savedLineItems,
-      // Preserve customer fields from current deal context
-      companyName: prev.companyName || savedConfig.companyName,
-      address: prev.address || savedConfig.address,
-      city: prev.city || savedConfig.city,
-      state: prev.state || savedConfig.state,
-      zip: prev.zip || savedConfig.zip,
-      phone: prev.phone || savedConfig.phone,
-      preparedBy: prev.preparedBy || savedConfig.preparedBy,
-      preparedByEmail: prev.preparedByEmail || savedConfig.preparedByEmail,
-      preparedByPhone: prev.preparedByPhone || savedConfig.preparedByPhone,
+      })),
+      companyName: prev.companyName || config.companyName,
+      address: prev.address || config.address,
+      address2: prev.address ? prev.address2 : config.address2,
+      city: prev.city || config.city,
+      state: prev.state || config.state,
+      zip: prev.zip || config.zip,
+      phone: prev.phone || config.phone,
+      preparedBy: prev.preparedBy || config.preparedBy,
+      preparedByEmail: prev.preparedByEmail || config.preparedByEmail,
+      preparedByPhone: prev.preparedByPhone || config.preparedByPhone,
+      sources: prev.sources,
     }));
+    restoreInputTexts(config);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replacement]);
 
-    // Restore text states for currency inputs
-    if (savedConfig.overageBWRate > 0) setOverageBWText(String(savedConfig.overageBWRate));
-    if (savedConfig.overageColorRate > 0) setOverageColorText(String(savedConfig.overageColorRate));
-    if (savedConfig.buyoutFinancingAmount > 0) setBuyoutFinancingText(String(savedConfig.buyoutFinancingAmount));
-    if (savedConfig.earlyTerminationFee > 0) setEarlyTerminationFeeText(String(savedConfig.earlyTerminationFee));
-    if (savedConfig.returnShipping > 0) setReturnShippingText(String(savedConfig.returnShipping));
-    if (savedConfig.paymentAmount > 0) setPaymentAmountText(String(savedConfig.paymentAmount));
-  }, [savedConfig]);
+  // A new quote number, or HubSpot ids for products typed by hand.
+  useEffect(() => {
+    if (!patch) return;
+    setFormData((prev) => {
+      const ids = patch.productIds || {};
+      const lineItems = prev.lineItems.some((li) => ids[li.id] && !li.hs_product_id)
+        ? prev.lineItems.map((li) => (ids[li.id] ? { ...li, hs_product_id: ids[li.id] } : li))
+        : prev.lineItems;
+      const quoteNumber = patch.quoteNumber || prev.quoteNumber;
+      return lineItems === prev.lineItems && quoteNumber === prev.quoteNumber ? prev : { ...prev, lineItems, quoteNumber };
+    });
+  }, [patch]);
 
   // Auto-recalculate retailPrice when line items change (skip for rentals — total is unknown)
   useEffect(() => {
-    if (!formData.lineItems || formData.lineItems.length === 0) return;
+    if (!formData.lineItems || (formData.lineItems.length === 0 && !formData.itemsCleared)) return;
     if (formData.leaseProgram === "rental") return;
     const total = formData.lineItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
     setFormData((prev) => {
@@ -973,7 +1015,7 @@ export function QuoteForm({
       }
       return prev;
     });
-  }, [formData.lineItems, formData.leaseProgram]);
+  }, [formData.lineItems, formData.itemsCleared, formData.leaseProgram]);
 
   // Auto-calculate base rate when service values change (if not manually set)
   useEffect(() => {
@@ -992,7 +1034,13 @@ export function QuoteForm({
     formData.baseRateManuallySet,
   ]);
 
+  // The first pass still holds the empty defaults; the filled-in quote follows.
+  const isFirstPassRef = useRef(true);
   useEffect(() => {
+    if (isFirstPassRef.current) {
+      isFirstPassRef.current = false;
+      return;
+    }
     onFormChange({ ...formData, branchOverrideCode: branchOverrideCode ?? null });
   }, [formData, onFormChange, branchOverrideCode]);
 
@@ -1042,7 +1090,7 @@ export function QuoteForm({
   const removeLineItem = (index: number) => {
     setFormData((prev) => {
       const newItems = prev.lineItems.filter((_, i) => i !== index);
-      return { ...prev, lineItems: newItems };
+      return { ...prev, lineItems: newItems, itemsCleared: newItems.length === 0 };
     });
   };
   const [dragIndex, setDragIndex] = useState<number | null>(null);
@@ -1246,10 +1294,17 @@ export function QuoteForm({
                 </Field>
                 <Field label="Sales Rep Phone">
                   <Input
+                    type="tel"
                     value={formData.preparedByPhone}
                     onChange={(e) => updateField("preparedByPhone", e.target.value)}
+                    onBlur={(e) => rememberRepPhone(portalId, formData.preparedByEmail, e.target.value)}
                     className="h-9 text-sm"
                   />
+                  {!formData.preparedByPhone?.trim() && (
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      Not in Settings yet. Type it once and it is filled in on your next quotes.
+                    </p>
+                  )}
                 </Field>
               </FieldGrid>
             </SectionCard>
@@ -1495,11 +1550,7 @@ export function QuoteForm({
                       placeholder="Model / item"
                       className="h-8 text-sm flex-1 min-w-0"
                     />
-                    <Input
-                      type="number"
-                      min="1"
-                      value={item.quantity}
-                      onChange={(e) => updateLineItem(idx, "quantity", parseInt(e.target.value) || 1)}
+                    <QuantityInput value={item.quantity} onValueChange={(n) => updateLineItem(idx, "quantity", n)}
                       className="h-8 text-sm w-14 shrink-0"
                       title="Qty"
                     />
@@ -1664,11 +1715,7 @@ export function QuoteForm({
                             <div className="grid grid-cols-1 sm:grid-cols-[10rem_5rem_1fr] gap-3 min-w-0">
                               <Field label="Type">{typeSelect(hw, hwIdx)}</Field>
                               <Field label="Qty">
-                                <Input
-                                  type="number"
-                                  min="1"
-                                  value={hw.quantity}
-                                  onChange={(e) => updateLineItem(hwIdx, "quantity", parseInt(e.target.value) || 1)}
+                                <QuantityInput value={hw.quantity} onValueChange={(n) => updateLineItem(hwIdx, "quantity", n)}
                                   className="h-9 text-sm"
                                 />
                               </Field>
@@ -1696,13 +1743,7 @@ export function QuoteForm({
                                             placeholder="Model / item"
                                             className="h-8 text-sm flex-1 min-w-0"
                                           />
-                                          <Input
-                                            type="number"
-                                            min="1"
-                                            value={kid.quantity}
-                                            onChange={(e) =>
-                                              updateLineItem(kIdx, "quantity", parseInt(e.target.value) || 1)
-                                            }
+                                          <QuantityInput value={kid.quantity} onValueChange={(n) => updateLineItem(kIdx, "quantity", n)}
                                             className="h-8 text-sm w-14 shrink-0"
                                             title="Qty"
                                           />

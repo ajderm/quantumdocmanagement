@@ -1,3 +1,4 @@
+import { calendarDate } from "@/lib/calendarDate";
 import { useState, useEffect, useRef } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -277,7 +278,7 @@ export function LeaseReturnForm({
                   <Calendar
                     mode="single"
                     selected={formData.leaseEndDate || undefined}
-                    onSelect={(date) => updateField("leaseEndDate", date || null)}
+                    onSelect={(date) => updateField("leaseEndDate", calendarDate(date))}
                     initialFocus
                     className="pointer-events-auto"
                   />

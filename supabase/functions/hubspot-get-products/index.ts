@@ -1,34 +1,12 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import { validatePortalId, createErrorResponse, createJsonResponse } from '../_shared/validation.ts';
 import { getValidAccessToken } from '../_shared/hubspot-token.ts';
+import { normalizeProductType, productFilterGroups } from '../_shared/product-search.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version',
 };
-
-// Normalization map for common hs_product_type variants
-const TYPE_ALIASES: Record<string, string> = {
-  'hw': 'Hardware',
-  'hardware': 'Hardware',
-  'acc': 'Accessory',
-  'accessory': 'Accessory',
-  'accessories': 'Accessory',
-  'service': 'Service',
-  'svc': 'Service',
-  'software': 'Software',
-  'sw': 'Software',
-};
-
-function normalizeProductType(raw: string | null | undefined): string {
-  if (!raw) return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  const lower = trimmed.toLowerCase();
-  if (TYPE_ALIASES[lower]) return TYPE_ALIASES[lower];
-  // Title-case: first letter uppercase, rest lowercase
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
-}
 
 // Collect ALL distinct pricing-source (dealer) values across the entire product
 // library. Instead of paging every product (the search API stops at 10,000 results),
@@ -101,9 +79,16 @@ Deno.serve(async (req) => {
 
     const accessToken = await getValidAccessToken(supabase, portalId);
 
-    // Don't filter by productType at HubSpot level — we normalize + override after fetch
+    // Portal-level reclassifications. Read first: the type filter needs them.
+    const { data: overrides, error: overridesError } = await supabase
+      .from('product_type_overrides')
+      .select('hs_product_id, product_type')
+      .eq('portal_id', portalId);
+    if (overridesError) console.error('Could not read product type overrides:', overridesError);
+    const overrideMap = new Map<string, string>((overrides ?? []).map((o: any) => [o.hs_product_id, o.product_type]));
+
     const searchBody: any = {
-      filterGroups: [],
+      filterGroups: productFilterGroups({ dealer: dealerFilter, productType, overrides: overrides ?? [] }),
       properties: [
         'name', 'hs_sku', 'description', 'price',
         'hs_cost_of_goods_sold', 'unit_cost', 'hs_product_type',
@@ -115,17 +100,6 @@ Deno.serve(async (req) => {
 
     if (search) {
       searchBody.query = search;
-    }
-
-    // Filter by dealer/pricing source at HubSpot API level for accurate results
-    if (dealerFilter) {
-      searchBody.filterGroups = [{
-        filters: [{
-          propertyName: 'dealer',
-          operator: 'EQ',
-          value: dealerFilter,
-        }],
-      }];
     }
 
     if (after) {
@@ -159,12 +133,16 @@ Deno.serve(async (req) => {
     if (trimmedSearch && (data.results || []).length === 0) {
       const wildcard = `*${trimmedSearch}*`;
       const fallbackBody: any = {
-        filterGroups: ['name', 'hs_sku', 'item_number'].map((prop) => ({
-          filters: [
-            { propertyName: prop, operator: 'CONTAINS_TOKEN', value: wildcard },
-            ...(dealerFilter ? [{ propertyName: 'dealer', operator: 'EQ', value: dealerFilter }] : []),
-          ],
-        })),
+        // HubSpot allows five groups: three properties for products typed in
+        // HubSpot, two for those reclassified into this type here.
+        filterGroups: (() => {
+          const byProperty = ['name', 'item_number', 'hs_sku'].map((prop) =>
+            productFilterGroups({
+              dealer: dealerFilter, productType, overrides: overrides ?? [],
+              extra: [{ propertyName: prop, operator: 'CONTAINS_TOKEN', value: wildcard }],
+            }));
+          return [...byProperty.map((g) => g[0]), ...byProperty.slice(0, 2).flatMap((g) => g.slice(1))];
+        })(),
         properties: searchBody.properties,
         limit: 100,
         sorts: [{ propertyName: 'name', direction: 'ASCENDING' }],
@@ -188,19 +166,6 @@ Deno.serve(async (req) => {
         data = fallbackData;
       } else {
         console.error('Wildcard fallback search error:', fallbackResponse.status, await fallbackResponse.text());
-      }
-    }
-
-    // Fetch portal-level product type overrides
-    const { data: overrides } = await supabase
-      .from('product_type_overrides')
-      .select('hs_product_id, product_type')
-      .eq('portal_id', portalId);
-
-    const overrideMap = new Map<string, string>();
-    if (overrides) {
-      for (const o of overrides) {
-        overrideMap.set(o.hs_product_id, o.product_type);
       }
     }
 
@@ -232,7 +197,7 @@ Deno.serve(async (req) => {
       ? [...new Set(products.map((p: any) => p.dealer).filter(Boolean))].sort()
       : await collectAllDealerValues(accessToken);
 
-    // Apply productType filter AFTER normalization + overrides
+    // Safety net for spellings the search could not express.
     if (productType) {
       products = products.filter((p: any) => p.productType === productType);
     }

@@ -1,0 +1,14 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { fitOnePage, fitScale, inkRows, planPages } from '../../src/lib/pdfPages.ts';
+const rows = (height: number, ink: [number, number][]) => { const r = new Uint8Array(height); ink.forEach(([a, b]) => r.fill(1, a, b)); return r; };
+const lines = (n: number, step: number, tall: number) => Array.from({ length: n }, (_, i) => [i * step, i * step + tall] as [number, number]);
+test('a full-height template with one page of content is one page', () => assert.equal(planPages(rows(1100, [[10, 900]]), 1015).length, 1));
+test('a break never cuts through a line', () => { const r = rows(2000, lines(60, 30, 18)); for (const s of planPages(r, 1000).slice(0, -1)) assert.ok(!(r[s.bottom - 1] && r[s.bottom])); });
+test('nothing printed is lost, and no page is too long', () => { const r = rows(3000, lines(95, 31, 20)); const p = planPages(r, 1000); const seen = new Uint8Array(3000); p.forEach((s) => seen.fill(1, s.top, s.bottom)); r.forEach((v, y) => { if (v) assert.equal(seen[y], 1, `row ${y}`); }); p.forEach((s) => assert.ok(s.bottom - s.top <= 1000)); });
+test('a signature block moves to the next page whole', () => { const p = planPages(rows(1300, [[0, 940], [950, 1200]]), 1000, [{ top: 950, bottom: 1200 }]); assert.equal(p[0].bottom, 950); assert.equal(p.length, 2); });
+test('a solid block longer than a page still ends', () => assert.ok(planPages(rows(5000, [[0, 5000]]), 1000).length >= 5));
+test('an empty document is one page', () => assert.equal(planPages(rows(1100, []), 1000).length, 1));
+test('ink detection ignores white', () => assert.deepEqual([...inkRows(new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255]), 1, 2)], [0, 1]));
+test('slightly too long fits one page, much too long does not shrink', () => { const r = rows(2000, [[0, 1050]]); const f = fitScale(r, 1000); assert.ok(f > 1.05 && f < 1.07); assert.equal(planPages(r, 1000 * f).length, 1); assert.equal(fitScale(rows(2000, [[0, 1300]]), 1000), 1); assert.equal(fitScale(rows(2000, [[0, 900]]), 1000), 1); });
+test('blank space at the top goes before the text gets smaller', () => { const u = 1000; const a = fitOnePage(rows(2000, [[100, 1080]]), u, 10); assert.equal(a.start, 0); const b = fitOnePage(rows(2000, [[100, 1150]]), u, 10); assert.equal(b.start, 90); assert.ok(b.fit < 1.08); assert.deepEqual(fitOnePage(rows(2000, [[100, 1700]]), u, 10), { start: 0, fit: 1 }); });

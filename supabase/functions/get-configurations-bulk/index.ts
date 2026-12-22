@@ -109,89 +109,89 @@ Deno.serve(async (req) => {
     ] = await Promise.all([
       supabase
         .from('quote_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('installation_configurations')
-        .select('line_item_id, configuration')
+        .select('line_item_id, configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType),
       supabase
         .from('service_agreement_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('fmv_lease_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('lease_funding_configurations')
-        .select('line_item_id, configuration')
+        .select('line_item_id, configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType),
       supabase
         .from('loi_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('lease_return_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('interterritorial_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('new_customer_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('relocation_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('removal_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('commission_configurations')
-        .select('configuration')
+        .select('configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType)
         .maybeSingle(),
       supabase
         .from('custom_document_configurations')
-        .select('custom_document_id, configuration')
+        .select('custom_document_id, configuration, updated_at')
         .eq('portal_id', portalId)
         .eq('deal_id', dealId)
         .eq('object_type', objectType),
@@ -237,8 +237,36 @@ Deno.serve(async (req) => {
       customDocuments: customDocConfigs,
     };
 
+    // When each document was last saved, so the app can tell whether work it
+    // kept on a rep's computer is newer than what is stored here.
+    const updatedAt: Record<string, string> = {};
+    const note = (key: string, row: { updated_at?: string | null } | null | undefined) => {
+      if (row?.updated_at) updatedAt[key] = row.updated_at;
+    };
+    note('quote', quoteResult.data); note('service_agreement', serviceAgreementResult.data);
+    note('fmv_lease', fmvLeaseResult.data); note('loi', loiResult.data); note('lease_return', leaseReturnResult.data);
+    note('interterritorial', interterritorialResult.data); note('new_customer', newCustomerResult.data);
+    note('relocation', relocationResult.data); note('removal', removalResult.data); note('commission', commissionResult.data);
+    (installationResult.data ?? []).forEach((r: any) => note(`installation:${r.line_item_id}`, r));
+    (leaseFundingResult.data ?? []).forEach((r: any) => note(`lease_funding:${r.line_item_id}`, r));
+    (customDocResult.data ?? []).forEach((r: any) => note(`custom_document:${r.custom_document_id}`, r));
+
+    // A failed read must not look like "nothing saved": the app would open an
+    // empty form and autosave it over the real one.
+    const failed = [
+      quoteResult, installationResult, serviceAgreementResult, fmvLeaseResult, leaseFundingResult, loiResult, leaseReturnResult,
+      interterritorialResult, newCustomerResult, relocationResult, removalResult, commissionResult, customDocResult,
+    ].find((r) => r.error);
+    if (failed) {
+      console.error('Configuration read failed:', failed.error);
+      return new Response(
+        JSON.stringify({ error: 'Failed to load saved documents' }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     return new Response(
-      JSON.stringify({ data: response }),
+      JSON.stringify({ data: response, updatedAt }),
       { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   } catch (error) {

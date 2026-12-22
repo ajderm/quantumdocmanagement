@@ -349,6 +349,8 @@ export function installationRenderPayload(
   }
   for (const a of form.linkedAccessories ?? []) {
     if (!clean(a.model) && !clean(a.description)) continue;
+    // Set to zero on this unit's sheet: it went on another unit.
+    if (a.quantity === 0) continue;
     entries.push({
       source: { model: a.model, description: a.description },
       line: {
@@ -677,17 +679,25 @@ export function serviceAgreementRenderPayload(
     overageColorRate: positive(quoted.overageColorRate) ?? fromCrm.overageColorRate,
     serviceBaseRate: positive(quoted.serviceBaseRate) ?? fromCrm.serviceBaseRate,
   };
+  /**
+   * The rep zeroed a figure the quote has: nothing included, billed per copy.
+   * That must print as 0, not quietly return to the quoted volume.
+   */
+  const zeroed = (entered: unknown[], fallback: unknown) => {
+    const given = entered.filter((v) => clean(v) !== null).map(num);
+    return given.length > 0 && given.every((v) => v === 0) && positive(fallback) !== null;
+  };
   const sum = (pick: (r: ServiceAgreementRateLike) => unknown, fallback: unknown) => {
     const values = rateRows.map(pick).map(positive).filter((v): v is number => v !== null);
     if (values.length) return money(values.reduce((a, b) => a + b, 0));
-    return positive(fallback);
+    return zeroed(rateRows.map(pick), fallback) ? 0 : positive(fallback);
   };
   const first = (pick: (r: ServiceAgreementRateLike) => unknown, fallback: unknown) => {
     for (const row of rateRows) {
       const v = positive(pick(row));
       if (v !== null) return v;
     }
-    return positive(fallback);
+    return zeroed(rateRows.map(pick), fallback) ? 0 : positive(fallback);
   };
 
   const term = num(form.contractLengthMonths) ?? leaseFromDeal(ctx).term;

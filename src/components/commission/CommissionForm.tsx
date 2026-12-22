@@ -1,3 +1,4 @@
+import { quotedPayment } from "@/lib/leasePrefill";
 import { useState, useEffect, useRef } from "react";
 import { todayLocalDateString } from "@/lib/dateUtils";
 import { computeCommissionTotals, buyoutFromQuoteConfig } from "./commissionCalc";
@@ -12,19 +13,10 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AlertTriangle } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import type { SourceSnapshot } from "@/lib/carryOver";
+import { completeCommission, type CommissionLine } from "@/lib/commissionSync";
 
-export interface CommissionLineItem {
-  id: string;
-  quantity: number;
-  description: string;
-  billed: number;
-  repCost: number;
-  condition: string;
-  dealerSource: string;
-  specialPricing: string;
-  machineType: "Color" | "Mono";
-  commissionPercent?: number;
-}
+export type CommissionLineItem = CommissionLine;
 
 export interface CommissionFormData {
   // Sale Info
@@ -80,12 +72,16 @@ export interface CommissionFormData {
   salesRepSignature: string;
   salesManagerSignature: string;
   presidentSignature: string;
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
 }
 
 interface CommissionFormProps {
+  /** The quoted monthly lease, for a leased sale. */
+  lease?: { term: string; payment: string } | null;
   deal: any;
   company: any;
   contacts: any[];
@@ -146,6 +142,7 @@ export function getDefaultCommissionFormData(): CommissionFormData {
 }
 
 export function CommissionForm({
+  lease,
   deal,
   company,
   lineItems,
@@ -282,16 +279,39 @@ export function CommissionForm({
     }
   };
 
-  // Auto-populate commission % from commissionUsers when salesRepresentative changes
+  // A term that was quoted brings its quoted payment, over the rate sheet's.
+  const applyQuotedPayment = (term: number) => {
+    const payment = parseFloat(quotedPayment(quoteConfig, term)) || 0;
+    if (payment > 0) handleLeasePaymentChange(payment);
+  };
+
+  // Commission % comes from Settings for the selected rep. A percentage typed
+  // on the sheet is kept until a different rep is chosen.
   useEffect(() => {
     if (!commissionUsers?.length || !formData.salesRepresentative) return;
-    const match = commissionUsers.find(
-      (u) => u.hubspot_user_name.toLowerCase() === formData.salesRepresentative.toLowerCase(),
-    );
-    if (match) {
-      setFormData((prev) => ({ ...prev, commissionPercentage: match.commission_percentage }));
-    }
+    const rep = formData.salesRepresentative.trim().toLowerCase();
+    const match = commissionUsers.find((u) => u.hubspot_user_name.trim().toLowerCase() === rep);
+    if (!match) return;
+    setFormData((prev) => {
+      const last = prev.sources?.commissionPercentage;
+      const edited = prev.sources?.commissionRep === rep && last !== undefined && Number(last) !== prev.commissionPercentage;
+      if (edited) return prev;
+      return {
+        ...prev,
+        commissionPercentage: match.commission_percentage,
+        sources: { ...(prev.sources || {}), commissionRep: rep, commissionPercentage: String(match.commission_percentage) },
+      };
+    });
   }, [formData.salesRepresentative, commissionUsers]);
+
+  const complete = (form: CommissionFormData): CommissionFormData =>
+    completeCommission(form, {
+      company,
+      orderNumber: deal?.hsObjectId,
+      salesRepresentative: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
+      quote: quoteConfig,
+      quoteBuyout: buyoutFromQuoteConfig(quoteConfig),
+    });
 
   // Initialize from HubSpot data and/or saved config
   useEffect(() => {
@@ -306,19 +326,7 @@ export function CommissionForm({
       : todayLocalDateString();
 
     const hubspotData: Partial<CommissionFormData> = {
-      salesRepresentative: dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "",
       soldOnDate: formattedCloseDate,
-      customer: company?.name || "",
-      orderNumber: deal?.hsObjectId || "",
-      address: company?.apAddress || company?.address || "",
-      cityStateZip: [
-        company?.apCity || company?.city,
-        company?.apState || company?.state,
-        company?.apZip || company?.zip,
-      ]
-        .filter(Boolean)
-        .join(", "),
-      county: company?.county || "",
       lineItems: (lineItems || []).map((item: any) => ({
         id: item.id || `li-${Date.now()}-${Math.random()}`,
         quantity: item.quantity || 1,
@@ -332,10 +340,6 @@ export function CommissionForm({
       })),
       approvalAmount: parseFloat(deal?.amount) || 0,
     };
-
-    // Try to pre-populate buyout from quote config (shared derivation so the
-    // quote page and this tab always agree — see commissionCalc.ts).
-    const buyoutFromQuote = buyoutFromQuoteConfig(quoteConfig);
 
     if (savedConfig) {
       const merged = { ...getDefaultCommissionFormData(), ...savedConfig };
@@ -368,115 +372,52 @@ export function CommissionForm({
         }));
       }
 
-      // Re-apply fresh HubSpot condition/dealer values
-      if (lineItems?.length && merged.lineItems?.length) {
-        merged.lineItems = merged.lineItems.map((savedItem: any, idx: number) => {
-          const freshItem = (lineItems as any[])[idx];
-          if (freshItem) {
-            return {
-              ...savedItem,
-              condition:
-                freshItem.condition ||
-                freshItem.properties?.condition ||
-                freshItem.properties?.hs_product_condition ||
-                savedItem.condition ||
-                "New",
-              dealerSource: freshItem.dealer || freshItem.properties?.dealer || savedItem.dealerSource || "",
-              machineType:
-                savedItem.machineType ||
-                freshItem.machineType ||
-                freshItem.properties?.color_mono ||
-                freshItem.properties?.machine_type ||
-                "Color",
-            };
-          }
-          return savedItem;
-        });
-      }
-
-      // Pre-populate buyout from quote if not already set
-      if (buyoutFromQuote > 0 && !merged.buyoutTradeUp) {
-        merged.buyoutTradeUp = buyoutFromQuote;
-      }
-
-      setFormData(merged);
+      const completed = complete(merged);
+      setFormData(completed);
       // Restore text fields. Use != null (not truthiness) so an explicit 0
       // saved by the rep is honored — otherwise a zeroed cost (e.g. shipping)
       // would fall back to the non-zero text default ("170"/"100") on remount
       // and look like it reverted to the default.
       const restoreText = (v: unknown, setter: (s: string) => void) =>
         setter(v !== null && v !== undefined ? String(v) : "");
-      restoreText(merged.buyoutTradeUp, setBuyoutText);
-      restoreText(merged.shippingCosts, setShippingText);
-      restoreText(merged.setupCost, setSetupCostText);
-      restoreText(merged.deliveryCost, setDeliveryCostText);
-      restoreText(merged.connectivity, setConnectivityText);
-      restoreText(merged.itProfessionalServices, setItText);
-      restoreText(merged.leadFee, setLeadFeeText);
-      restoreText(merged.splitPercentage, setSplitText);
-      restoreText(merged.otherSalesFees, setOtherText);
-      restoreText((savedConfig as any).connectedAmount, setConnectedText);
-      restoreText((savedConfig as any).rateUsed, setRateText);
+      restoreText(completed.buyoutTradeUp, setBuyoutText);
+      restoreText(completed.shippingCosts, setShippingText);
+      restoreText(completed.setupCost, setSetupCostText);
+      restoreText(completed.deliveryCost, setDeliveryCostText);
+      restoreText(completed.connectivity, setConnectivityText);
+      restoreText(completed.itProfessionalServices, setItText);
+      restoreText(completed.leadFee, setLeadFeeText);
+      restoreText(completed.splitPercentage, setSplitText);
+      restoreText(completed.otherSalesFees, setOtherText);
+      restoreText(completed.connectedAmount, setConnectedText);
+      restoreText(completed.rateUsed, setRateText);
     } else {
-      const initData = { ...getDefaultCommissionFormData(), ...hubspotData };
-      if (buyoutFromQuote > 0) {
-        initData.buyoutTradeUp = buyoutFromQuote;
-        setBuyoutText(String(buyoutFromQuote));
-      }
+      const initData = complete({ ...getDefaultCommissionFormData(), ...hubspotData });
+      setBuyoutText(initData.buyoutTradeUp ? String(initData.buyoutTradeUp) : "");
       setFormData(initData);
     }
 
     hasInitializedRef.current = true;
   }, [deal, company, dealOwner, lineItems, savedConfig, quoteConfig]);
 
-  // Sync line items from quote form when quote data changes (after initial load)
+  // Follow later changes to the quote, company or deal owner.
   useEffect(() => {
     if (!hasInitializedRef.current) return;
-    if (!quoteConfig?.lineItems?.length) return;
+    setFormData((prev) => {
+      const next = complete(prev);
+      if (next.buyoutTradeUp !== prev.buyoutTradeUp) setBuyoutText(String(next.buyoutTradeUp));
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteConfig, company, dealOwner, deal?.hsObjectId]);
 
-    const quoteLineItems = quoteConfig.lineItems.map((item: any) => ({
-      id: item.id || `li-${Date.now()}-${Math.random()}`,
-      quantity: item.quantity || 1,
-      description: `${item.quantity || 1} - ${item.description || item.model || ""}`,
-      billed: item.price || 0,
-      repCost: item.cost || 0,
-      condition: item.condition || "New",
-      dealerSource: item.dealerSource || "",
-      specialPricing: "",
-      machineType: item.machineType || "Color",
-    }));
-
-    // Only update if line items actually changed
-    const currentDesc = formData.lineItems.map((li) => `${li.description}|${li.billed}|${li.repCost}`).join(",");
-    const newDesc = quoteLineItems.map((li: any) => `${li.description}|${li.billed}|${li.repCost}`).join(",");
-
-    if (currentDesc !== newDesc) {
-      setFormData((prev) => ({
-        ...prev,
-        lineItems: quoteLineItems,
-        approvalAmount: quoteConfig.retailPrice || prev.approvalAmount,
-      }));
-    }
-  }, [quoteConfig?.lineItems, quoteConfig?.retailPrice]);
-
-  // Sync buyout from quote when it changes
+  // The first pass still holds the empty defaults; the filled-in form follows.
+  const isFirstPassRef = useRef(true);
   useEffect(() => {
-    if (!hasInitializedRef.current || !quoteConfig) return;
-
-    const buyoutFromQuote = buyoutFromQuoteConfig(quoteConfig);
-
-    if (buyoutFromQuote > 0 && buyoutFromQuote !== formData.buyoutTradeUp) {
-      setFormData((prev) => ({ ...prev, buyoutTradeUp: buyoutFromQuote }));
-      setBuyoutText(String(buyoutFromQuote));
+    if (isFirstPassRef.current) {
+      isFirstPassRef.current = false;
+      return;
     }
-  }, [
-    quoteConfig?.paymentAmount,
-    quoteConfig?.paymentsRemaining,
-    quoteConfig?.earlyTerminationFee,
-    quoteConfig?.returnShipping,
-  ]);
-
-  useEffect(() => {
     onFormChange(formData);
   }, [formData, onFormChange]);
 
@@ -538,11 +479,18 @@ export function CommissionForm({
     } else if (value.startsWith("Lease -- ")) {
       // Auto-populate lease company from selection
       const companyName = value.replace("Lease -- ", "");
+      // Term and payment were settled on the quote and the lease.
+      const payment = parseFloat(lease?.payment || "") || 0;
+      const useQuoted = !formData.leasePayment && payment > 0;
+      const rate = useQuoted ? rateFromPayment(getCommissionBase(), payment) : 0;
       setFormData((prev) => ({
         ...prev,
         transactionType: value,
         leaseCompany: companyName,
+        leaseTerm: prev.leaseTerm || parseInt(lease?.term || "", 10) || 0,
+        ...(useQuoted ? { leasePayment: payment, rateUsed: rate } : {}),
       }));
+      if (useQuoted) setRateText(rate > 0 ? String(rate) : "");
     }
   };
 
@@ -658,7 +606,7 @@ export function CommissionForm({
       {/* Line Items */}
       <SectionCard title="Equipment Items" icon={Package}>
         <div className="space-y-2">
-          <div className="grid grid-cols-[1fr_80px_80px_60px_80px_80px_100px] gap-2 text-xs font-medium text-muted-foreground px-1">
+          <div className="grid grid-cols-[minmax(0,1fr)_92px_92px_56px_84px_72px_124px] gap-2 text-xs font-medium text-muted-foreground px-1">
             <span>Description</span>
             <span>Billed</span>
             <span>Rep Cost</span>
@@ -668,7 +616,7 @@ export function CommissionForm({
             <span>Pricing Source</span>
           </div>
           {formData.lineItems.map((item, index) => (
-            <div key={item.id} className="grid grid-cols-[1fr_80px_80px_60px_80px_80px_100px] gap-2">
+            <div key={item.id} className="grid grid-cols-[minmax(0,1fr)_92px_92px_56px_84px_72px_124px] gap-2">
               <Input
                 className="h-8 text-sm"
                 value={item.description}
@@ -718,7 +666,7 @@ export function CommissionForm({
               />
             </div>
           ))}
-          <div className="grid grid-cols-[1fr_80px_80px_60px_80px_80px_100px] gap-2 text-xs font-bold px-1 pt-1 border-t">
+          <div className="grid grid-cols-[minmax(0,1fr)_92px_92px_56px_84px_72px_124px] gap-2 text-xs font-bold px-1 pt-1 border-t">
             <span>Total Equipment</span>
             <span className="text-right">${formatCurrency(totalBilled)}</span>
             <span className="text-right">${formatCurrency(totalRepCost)}</span>
@@ -901,6 +849,7 @@ export function CommissionForm({
                       const term = parseInt(v) || 0;
                       updateField("leaseTerm", term);
                       autoPopulateRate(formData.leaseCompany, term);
+                      applyQuotedPayment(term);
                     }}
                   >
                     <SelectTrigger className="h-7 text-sm">

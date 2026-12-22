@@ -1,3 +1,4 @@
+import { calendarDate } from "@/lib/calendarDate";
 import { useState, useEffect, useRef, ChangeEvent } from "react";
 import { SectionCard, FieldGrid, Field } from "@/components/shared";
 import { Switch } from "@/components/ui/switch";
@@ -13,6 +14,9 @@ import { CalendarIcon, Plus, Trash2, Upload } from "lucide-react";
 import { format, subDays } from "date-fns";
 import { cn } from "@/lib/utils";
 import { Checkbox } from "@/components/ui/checkbox";
+import { carryFields, type SourceSnapshot } from "@/lib/carryOver";
+import { billToAddress, shipToAddress, type CompanyAddressFields } from "@/lib/companyAddress";
+import { reviveDate } from "@/lib/serviceAgreement";
 
 export interface EquipmentItem {
   model: string;
@@ -63,34 +67,18 @@ export interface LoiFormData {
   // Signature
   signerName: string;
   signerTitle: string;
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   termsInclude?: boolean;
   termsTemplateId?: string;
   termsCustomText?: string;
 }
 
-interface LineItem {
-  id: string;
-  name: string;
-  quantity: number;
-  price: number;
-  description?: string;
-  category?: string;
-  serial?: string;
-  model?: string;
-}
-
-interface Company {
+interface Company extends CompanyAddressFields {
   name?: string;
   phone?: string;
   website?: string;
-  deliveryAddress?: string;
-  deliveryCity?: string;
-  deliveryState?: string;
-  deliveryZip?: string;
-  apAddress?: string;
-  apCity?: string;
-  apState?: string;
-  apZip?: string;
+  domain?: string;
 }
 
 interface LabeledContact {
@@ -119,7 +107,6 @@ interface FMVLeaseFormData {
 
 interface LoiFormProps {
   company: Company | null;
-  lineItems: LineItem[];
   dealOwner: { firstName?: string; lastName?: string } | null;
   labeledContacts: LabeledContacts | null;
   fmvLeaseFormData: FMVLeaseFormData | null;
@@ -132,51 +119,55 @@ const MAX_EQUIPMENT_ROWS = 10;
 
 export function LoiForm({
   company,
-  lineItems,
   labeledContacts,
   fmvLeaseFormData,
   onFormChange,
   savedConfig,
 }: LoiFormProps) {
-  const hasInitializedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const createInitialFormData = (): LoiFormData => {
-    const today = new Date();
-    const primaryContact = labeledContacts?.shippingContact || labeledContacts?.apContact;
+  /** Fill the letter from the company, contacts and lease; edits are kept. */
+  const complete = (form: LoiFormData): LoiFormData => {
+    const contact = labeledContacts?.shippingContact || labeledContacts?.apContact;
+    const ship = shipToAddress(company);
+    const bill = billToAddress(company);
+    const lease = fmvLeaseFormData;
+    // Use the lease's billing address as a whole or not at all.
+    const customer = lease?.billingAddress?.trim()
+      ? { street: lease.billingAddress, city: lease.billingCity, state: lease.billingState, zip: lease.billingZip }
+      : bill;
+    return carryFields(form, {
+      customerCompanyName: company?.name,
+      customerHeaderAddress: ship.line1,
+      customerHeaderAddress2: ship.line2,
+      customerHeaderCity: ship.city,
+      customerHeaderState: ship.state,
+      customerHeaderZip: ship.zip,
+      customerHeaderPhone: company?.phone,
+      customerHeaderWebsite: company?.website || company?.domain,
+      businessName: lease?.companyLegalName || company?.name,
+      customerAddress: customer.street,
+      customerCityState: [customer.city, customer.state].filter(Boolean).join(", "),
+      customerZip: customer.zip,
+      customerContact: contact ? `${contact.firstName || ""} ${contact.lastName || ""}`.trim() : "",
+      customerEmail: contact?.email,
+      customerPhone: lease?.phone || contact?.phone || company?.phone,
+      returnInstructionsEmail: contact?.email,
+    });
+  };
 
-    // Build customer city, state from available data
-    const city = fmvLeaseFormData?.billingCity || company?.apCity || company?.deliveryCity || "";
-    const state = fmvLeaseFormData?.billingState || company?.apState || company?.deliveryState || "";
-    const customerCityState = [city, state].filter(Boolean).join(", ");
-
-    // Build equipment array from line items (take first few)
-    const equipmentFromLineItems: EquipmentItem[] = lineItems
-      .slice(0, MAX_EQUIPMENT_ROWS)
-      .map((item) => ({
-        model: item.model || item.name || "",
-        serial: item.serial || "",
-      }))
-      .filter((e) => e.model || e.serial);
-
-    // Ensure at least one empty row if no equipment
-    const initialEquipment = equipmentFromLineItems.length > 0 ? equipmentFromLineItems : [{ model: "", serial: "" }];
-
-    return {
-      // Customer Company Header - pre-populate from Ship To address
+  const createForm = (): LoiFormData => {
+    const blank: LoiFormData = {
       customerLogoUrl: "",
-      customerCompanyName: company?.name || "",
-      customerHeaderAddress: company?.deliveryAddress || "",
+      customerCompanyName: "",
+      customerHeaderAddress: "",
       customerHeaderAddress2: "",
-      customerHeaderCity: company?.deliveryCity || "",
-      customerHeaderState: company?.deliveryState || "",
-      customerHeaderZip: company?.deliveryZip || "",
-      customerHeaderPhone: company?.phone || "",
-      customerHeaderWebsite: company?.website || "",
-
-      date: today,
-
-      // Lease Company Information - mostly empty, user fills in
+      customerHeaderCity: "",
+      customerHeaderState: "",
+      customerHeaderZip: "",
+      customerHeaderPhone: "",
+      customerHeaderWebsite: "",
+      date: calendarDate(new Date()),
       leaseExpirationDate: null,
       sixtyDayLetterDue: null,
       leaseNumber: "",
@@ -184,74 +175,44 @@ export function LoiForm({
       leaseAddress: "",
       leaseCityState: "",
       leaseZip: "",
-
-      // Customer Information - pre-populate from HubSpot/other forms
-      businessName: fmvLeaseFormData?.companyLegalName || company?.name || "",
-      customerAddress: fmvLeaseFormData?.billingAddress || company?.apAddress || company?.deliveryAddress || "",
-      customerCityState,
-      customerZip: fmvLeaseFormData?.billingZip || company?.apZip || company?.deliveryZip || "",
-      customerContact: primaryContact
-        ? `${primaryContact.firstName || ""} ${primaryContact.lastName || ""}`.trim()
-        : "",
-      customerEmail: primaryContact?.email || "",
-      customerPhone: fmvLeaseFormData?.phone || primaryContact?.phone || company?.phone || "",
-
-      // Equipment
-      equipment: initialEquipment,
+      businessName: "",
+      customerAddress: "",
+      customerCityState: "",
+      customerZip: "",
+      customerContact: "",
+      customerEmail: "",
+      customerPhone: "",
+      // The machines going back to the leasing company. These are never the
+      // new ones on the quote, so nothing is assumed.
+      equipment: [{ model: "", serial: "" }],
       hasAdditionalEquipment: false,
-
-      // Termination Details - contract number often same as lease number
       contractNumber: "",
-      returnInstructionsEmail: primaryContact?.email || "",
-
-      // Signature - blank, customer fills this out
+      returnInstructionsEmail: "",
       signerName: "",
       signerTitle: "",
     };
+    if (!savedConfig) return complete(blank);
+    return complete({
+      ...blank,
+      ...savedConfig,
+      date: reviveDate(savedConfig.date),
+      leaseExpirationDate: reviveDate(savedConfig.leaseExpirationDate),
+      sixtyDayLetterDue: reviveDate(savedConfig.sixtyDayLetterDue),
+      equipment: savedConfig.equipment?.length ? savedConfig.equipment : blank.equipment,
+    });
   };
 
-  const [formData, setFormData] = useState<LoiFormData>(() => createInitialFormData());
+  const [formData, setFormData] = useState<LoiFormData>(createForm);
 
-  // Initialize from saved config or create new
+  // Follow later changes to the company, contacts or lease.
   useEffect(() => {
-    if (hasInitializedRef.current) return;
-
-    if (savedConfig) {
-      // Restore dates from ISO strings and ensure equipment array exists
-      const restored: LoiFormData = {
-        ...savedConfig,
-        date: savedConfig.date ? new Date(savedConfig.date) : null,
-        leaseExpirationDate: savedConfig.leaseExpirationDate ? new Date(savedConfig.leaseExpirationDate) : null,
-        sixtyDayLetterDue: savedConfig.sixtyDayLetterDue ? new Date(savedConfig.sixtyDayLetterDue) : null,
-        equipment: savedConfig.equipment || [{ model: "", serial: "" }],
-        hasAdditionalEquipment: savedConfig.hasAdditionalEquipment || false,
-        customerLogoUrl: savedConfig.customerLogoUrl || "",
-        customerCompanyName: savedConfig.customerCompanyName || "",
-        customerHeaderAddress: savedConfig.customerHeaderAddress || "",
-        customerHeaderAddress2: savedConfig.customerHeaderAddress2 || "",
-        customerHeaderCity: savedConfig.customerHeaderCity || "",
-        customerHeaderState: savedConfig.customerHeaderState || "",
-        customerHeaderZip: savedConfig.customerHeaderZip || "",
-        customerHeaderPhone: savedConfig.customerHeaderPhone || "",
-        customerHeaderWebsite: savedConfig.customerHeaderWebsite || "",
-      };
-      setFormData(restored);
-      onFormChange(restored);
-      hasInitializedRef.current = true;
-      return;
-    }
-
-    const initial = createInitialFormData();
-    setFormData(initial);
-    onFormChange(initial);
-    hasInitializedRef.current = true;
-  }, [savedConfig, company, lineItems, labeledContacts, fmvLeaseFormData]);
+    setFormData((prev) => complete(prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [company, labeledContacts, fmvLeaseFormData]);
 
   // Notify parent on form changes
   useEffect(() => {
-    if (hasInitializedRef.current) {
-      onFormChange(formData);
-    }
+    onFormChange(formData);
   }, [formData, onFormChange]);
 
   const updateField = <K extends keyof LoiFormData>(field: K, value: LoiFormData[K]) => {
@@ -264,7 +225,8 @@ export function LoiForm({
       }
 
       // Auto-sync contract number with lease number if contract number is empty
-      if (field === "leaseNumber" && !prev.contractNumber) {
+      // (or still mirrors what was typed so far)
+      if (field === "leaseNumber" && (!prev.contractNumber || prev.contractNumber === prev.leaseNumber)) {
         updated.contractNumber = value as string;
       }
 
@@ -312,9 +274,9 @@ export function LoiForm({
   return (
     <div className="space-y-4">
       {/* Letter Details */}
-      <SectionCard title="Letter Details" icon={FileText}>
+      <SectionCard title="Letter Details" icon={FileText} bodyClassName="space-y-4">
         <div className="space-y-2">
-          <Label>Date</Label>
+          <Label className="block">Date</Label>
           <Popover>
             <PopoverTrigger asChild>
               <Button
@@ -332,7 +294,7 @@ export function LoiForm({
               <Calendar
                 mode="single"
                 selected={formData.date || undefined}
-                onSelect={(date) => updateField("date", date || null)}
+                onSelect={(date) => updateField("date", calendarDate(date))}
                 initialFocus
                 className="pointer-events-auto"
               />
@@ -343,9 +305,9 @@ export function LoiForm({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         {/* Customer Company Header - for document output */}
-        <SectionCard title="Customer Company Header" icon={Building2}>
-          <p className="text-xs text-muted-foreground mb-2">
-            This information appears in the document header. Pre-populated from HubSpot Ship To address.
+        <SectionCard title="Customer Company Header" icon={Building2} bodyClassName="space-y-4">
+          <p className="text-xs text-muted-foreground">
+            This information appears in the document header. Filled from the customer's address in HubSpot.
           </p>
 
           {/* Logo Upload */}
@@ -462,7 +424,7 @@ export function LoiForm({
           </div>
         </SectionCard>
         {/* Lease Company Information */}
-        <SectionCard title="Lease Company Information" icon={Building2}>
+        <SectionCard title="Lease Company Information" icon={Building2} bodyClassName="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label>Lease Expiration Date</Label>
@@ -483,7 +445,7 @@ export function LoiForm({
                   <Calendar
                     mode="single"
                     selected={formData.leaseExpirationDate || undefined}
-                    onSelect={(date) => updateField("leaseExpirationDate", date || null)}
+                    onSelect={(date) => updateField("leaseExpirationDate", calendarDate(date))}
                     initialFocus
                     className="pointer-events-auto"
                   />
@@ -509,7 +471,7 @@ export function LoiForm({
                   <Calendar
                     mode="single"
                     selected={formData.sixtyDayLetterDue || undefined}
-                    onSelect={(date) => updateField("sixtyDayLetterDue", date || null)}
+                    onSelect={(date) => updateField("sixtyDayLetterDue", calendarDate(date))}
                     initialFocus
                     className="pointer-events-auto"
                   />
@@ -574,7 +536,7 @@ export function LoiForm({
       </div>
 
       {/* Customer Information */}
-      <SectionCard title="Customer Information" icon={Building2}>
+      <SectionCard title="Customer Information" icon={Building2} bodyClassName="space-y-4">
         <div className="space-y-2">
           <Label htmlFor="businessName">Business</Label>
           <Input
@@ -642,7 +604,7 @@ export function LoiForm({
       </SectionCard>
 
       {/* Equipment Being Returned */}
-      <SectionCard title="Equipment Being Returned" icon={Package}>
+      <SectionCard title="Equipment Being Returned" icon={Package} bodyClassName="space-y-4">
         <p className="text-xs text-muted-foreground">
           Add up to {MAX_EQUIPMENT_ROWS} equipment items. For additional equipment, check the box below.
         </p>
@@ -697,7 +659,7 @@ export function LoiForm({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
         {/* Termination Details */}
-        <SectionCard title="Termination Request Details" icon={FileText}>
+        <SectionCard title="Termination Request Details" icon={FileText} bodyClassName="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="contractNumber">Contract Number</Label>
             <Input
@@ -722,10 +684,10 @@ export function LoiForm({
           </div>
         </SectionCard>
         {/* Customer Signature */}
-        <SectionCard title="Customer Signature" icon={Building2}>
+        <SectionCard title="Customer Signature" icon={Building2} bodyClassName="space-y-4">
           <p className="text-xs text-muted-foreground bg-muted p-2 rounded">
             ℹ️ This section is completed by the customer who is requesting lease termination. Enter the customer
-            contact's name and title — they will sign this document.
+            contact's name and title. They will sign this document.
           </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-2">
