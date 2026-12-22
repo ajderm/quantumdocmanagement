@@ -1409,6 +1409,7 @@ export function QuoteForm({
                   <SelectItem value="Accessory">Accessory</SelectItem>
                   <SelectItem value="Software">Software</SelectItem>
                   <SelectItem value="Service">Service</SelectItem>
+                  <SelectItem value="Consumable">Consumable</SelectItem>
                   <SelectItem value="Supplies">Supplies</SelectItem>
                   <SelectItem value="Misc">Misc.</SelectItem>
                 </SelectContent>
