@@ -51,6 +51,22 @@ export function syncCommissionLines(
   });
 }
 
+/**
+ * Sheets saved before edits were tracked. If the sheet was saved after the
+ * quote, a cost or price that differs from the quote was typed by the rep and
+ * is marked as such. If the quote is newer, the difference is only out of date.
+ */
+export function markCommissionEdits<T extends { lineItems?: CommissionLine[] }>(
+  sheet: T, quoteItems: QuoteLine[] | undefined, sheetSavedAt?: string, quoteSavedAt?: string,
+): T {
+  // Both autosave within moments of each other; the order inside a couple of
+  // minutes says nothing.
+  const margin = 2 * 60 * 1000;
+  if (!sheetSavedAt || !quoteSavedAt || new Date(sheetSavedAt).getTime() + margin < new Date(quoteSavedAt).getTime()) return sheet;
+  const byId = new Map((quoteItems || []).map((i) => [i.id, commissionLineFromQuote(i).fromQuote]));
+  return { ...sheet, lineItems: sheet.lineItems?.map((l) => (l.fromQuote || !byId.has(l.id) ? l : { ...l, fromQuote: byId.get(l.id) })) };
+}
+
 interface CommissionLike {
   lineItems: CommissionLine[]; approvalAmount: number; buyoutTradeUp: number; sources?: SourceSnapshot;
 }

@@ -16,6 +16,12 @@ interface SaveConfigRequest {
   lineItemId?: string;
   customDocumentId?: string;
   configuration: Record<string, unknown>;
+  /**
+   * updated_at of the copy the caller last saw; null when it saw none. When
+   * given, a document changed since then is returned instead of overwritten.
+   * Callers that do not send it save unconditionally, as before.
+   */
+  baseUpdatedAt?: string | null;
 }
 
 // Validate portal ID format (numeric, reasonable length)
@@ -51,7 +57,7 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { portalId, dealId, objectType: rawObjectType, configType, lineItemId, customDocumentId, configuration }: SaveConfigRequest = await req.json();
+    const { portalId, dealId, objectType: rawObjectType, configType, lineItemId, customDocumentId, configuration, baseUpdatedAt }: SaveConfigRequest = await req.json();
 
     // Anchor object type: which CRM object the record ID belongs to
     const objectType = normalizeAnchorObjectType(rawObjectType);
@@ -158,9 +164,50 @@ Deno.serve(async (req) => {
       onConflict = 'portal_id,deal_id,object_type';
     }
 
-    const { error: saveError } = await supabase
-      .from(tableName)
-      .upsert(dataToSave, { onConflict });
+    const sameRow = (query: any) => {
+      let q = query.eq('portal_id', portalId).eq('deal_id', dealId).eq('object_type', objectType);
+      if (dataToSave.line_item_id) q = q.eq('line_item_id', dataToSave.line_item_id);
+      if (dataToSave.custom_document_id) q = q.eq('custom_document_id', dataToSave.custom_document_id);
+      return q;
+    };
+    const conflictReply = async () => {
+      const { data: current, error } = await sameRow(supabase.from(tableName).select('configuration, updated_at')).maybeSingle();
+      if (error || !current) return null;
+      return new Response(
+        JSON.stringify({ conflict: true, configuration: current.configuration, updatedAt: current.updated_at }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    };
+
+    let saved: { updated_at: string } | null = null;
+    let saveError: unknown = null;
+    if (baseUpdatedAt === undefined) {
+      const result = await supabase.from(tableName).upsert(dataToSave, { onConflict }).select('updated_at').maybeSingle();
+      saved = result.data;
+      saveError = result.error;
+    } else {
+      // One statement checks the version and writes, so two people saving at
+      // the same moment cannot both succeed.
+      if (baseUpdatedAt !== null) {
+        const result = await sameRow(supabase.from(tableName).update(dataToSave))
+          .eq('updated_at', baseUpdatedAt).select('updated_at').maybeSingle();
+        saved = result.data;
+        saveError = result.error;
+      }
+      if (!saved && !saveError) {
+        const reply = await conflictReply();
+        if (reply) return reply;
+        // Nothing stored (or deleted meanwhile): add it. Losing a race to
+        // another first save fails on the unique key and is a conflict too.
+        const result = await supabase.from(tableName).insert(dataToSave).select('updated_at').maybeSingle();
+        saved = result.data;
+        saveError = result.error;
+        if ((saveError as { code?: string } | null)?.code === '23505') {
+          const raced = await conflictReply();
+          if (raced) return raced;
+        }
+      }
+    }
 
     if (saveError) {
       console.error('Save error:', saveError);
@@ -180,7 +227,7 @@ Deno.serve(async (req) => {
     });
 
     return new Response(
-      JSON.stringify({ success: true }),
+      JSON.stringify({ success: true, updatedAt: saved?.updated_at }),
       { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   } catch (error) {

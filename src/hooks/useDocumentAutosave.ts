@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { AutosaveQueue, localDrafts, type Draft, type SaveStatus } from "@/lib/autosaveQueue";
+import { AutosaveQueue, canonical, localDrafts, type Draft, type SaveStatus } from "@/lib/autosaveQueue";
 
 const AUTOSAVE_DELAY = 1500;
 
@@ -21,31 +21,51 @@ export function useDocumentAutosave(portalId: string | null | undefined, dealId:
 
   const session = useMemo(() => {
     if (!portalId || !dealId) return null;
-    const drafts = localDrafts(`${portalId}|${dealId}`, window.localStorage);
-    const queue = new AutosaveQueue({
+    // Version of each stored document this window knows: null when there is
+    // none yet, undefined when unknown (then the server does not check).
+    const versions = new Map<string, string | null | undefined>();
+    const loaded = { current: false };
+    const versionOf = (key: string) => (versions.has(key) ? versions.get(key) : loaded.current ? null : undefined);
+    const drafts = localDrafts(`${portalId}|${dealId}`, window.localStorage, versionOf);
+    const queue: AutosaveQueue = new AutosaveQueue({
       delay: AUTOSAVE_DELAY,
       drafts,
       onStatus: (key, next) => setStatus((prev) => (prev[key] === next ? prev : { ...prev, [key]: next })),
       save: async (key, configuration) => {
         const { type, part } = splitKey(key);
-        const { data, error } = await supabase.functions.invoke("save-configuration", {
-          body: {
-            portalId,
-            dealId,
-            configType: type,
-            configuration,
-            ...(part && type === "custom_document" ? { customDocumentId: part } : {}),
-            ...(part && type !== "custom_document" ? { lineItemId: part } : {}),
-          },
-        });
-        if (error || data?.error) {
-          console.error(`Could not save ${key}:`, error || data.error);
-          return false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const baseUpdatedAt = versionOf(key);
+          const { data, error } = await supabase.functions.invoke("save-configuration", {
+            body: {
+              portalId,
+              dealId,
+              configType: type,
+              configuration,
+              ...(baseUpdatedAt === undefined ? {} : { baseUpdatedAt }),
+              ...(part && type === "custom_document" ? { customDocumentId: part } : {}),
+              ...(part && type !== "custom_document" ? { lineItemId: part } : {}),
+            },
+          });
+          if (error || data?.error) {
+            console.error(`Could not save ${key}:`, error || data.error);
+            return false;
+          }
+          if (!data?.conflict) {
+            versions.set(key, data?.updatedAt);
+            return true;
+          }
+          // The stored document is newer than the one this window knows. That
+          // is only a conflict if its content is news to us: a reply lost on
+          // the way back, or a version label, changes the date and no more.
+          versions.set(key, data.updatedAt);
+          const stored = canonical(data.configuration);
+          if (stored === canonical(configuration)) return true;
+          if (stored !== queue.savedCopy(key)) return "conflict";
         }
-        return true;
+        return false;
       },
     });
-    return { queue, drafts };
+    return { queue, drafts, versions, loaded };
   }, [portalId, dealId]);
 
   const sessionRef = useRef(session);
@@ -84,10 +104,29 @@ export function useDocumentAutosave(portalId: string | null | undefined, dealId:
     async (key: string, payload: unknown) => (await sessionRef.current?.queue.saveNow(key, payload)) ?? false,
     [],
   );
+  /** Versions of everything the server returned when the deal was opened. */
+  const setVersions = useCallback((updatedAt: Record<string, string> | undefined) => {
+    const s = sessionRef.current;
+    if (!s || !updatedAt) return;
+    Object.entries(updatedAt).forEach(([key, at]) => s.versions.set(key, at));
+    s.loaded.current = true;
+  }, []);
+  /** Saving a recovered draft must be checked against the copy it started from. */
+  const setDraftBase = useCallback((key: string, base: string | null) => {
+    sessionRef.current?.versions.set(key, base);
+    sessionRef.current?.queue.forget(key);
+  }, []);
+  const keepMine = useCallback(async (key: string) => (await sessionRef.current?.queue.keepMine(key)) ?? false, []);
+  /** Drop this window's version of one document, after saving all the others. */
+  const takeOther = useCallback(async (key: string) => {
+    sessionRef.current?.queue.discard(key);
+    await sessionRef.current?.queue.flushAll();
+  }, []);
+  const hasConflict = useCallback((key: string) => sessionRef.current?.queue.hasConflict(key) ?? false, []);
   const readDrafts = useCallback((): Draft[] => sessionRef.current?.drafts.read() ?? [], []);
   const dropDraft = useCallback((key: string) => sessionRef.current?.drafts.clear(key), []);
 
   const isBehind = useCallback((server: Record<string, unknown>) => sessionRef.current?.queue.isBehind(server) ?? false, []);
 
-  return { status, isBehind, schedule, baseline, saveNow, readDrafts, dropDraft };
+  return { status, isBehind, setVersions, setDraftBase, keepMine, takeOther, hasConflict, schedule, baseline, saveNow, readDrafts, dropDraft };
 }

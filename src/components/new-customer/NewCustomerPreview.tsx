@@ -1,3 +1,4 @@
+import { cityStateZip } from "@/lib/companyAddress";
 import { forwardRef } from 'react';
 import { NewCustomerFormData } from './NewCustomerForm';
 
@@ -110,7 +111,7 @@ export const NewCustomerPreview = forwardRef<HTMLDivElement, NewCustomerPreviewP
             <tbody>
               <tr><td className="py-0.5">{formData.hqAddress}</td></tr>
               {formData.hqAddress2 && <tr><td className="py-0.5">{formData.hqAddress2}</td></tr>}
-              <tr><td className="py-0.5">{formData.hqCity}, {formData.hqState} {formData.hqZip}</td></tr>
+              <tr><td className="py-0.5">{cityStateZip(formData.hqCity, formData.hqState, formData.hqZip)}</td></tr>
               <tr><td className="py-0.5">Phone: {formData.hqPhone}</td></tr>
               {formData.hqFax && <tr><td className="py-0.5">Fax: {formData.hqFax}</td></tr>}
               <tr><td className="py-0.5">Email: {formData.hqEmail}</td></tr>
@@ -131,7 +132,7 @@ export const NewCustomerPreview = forwardRef<HTMLDivElement, NewCustomerPreviewP
                 <>
                   <tr><td className="py-0.5">{formData.branchAddress}</td></tr>
                   {formData.branchAddress2 && <tr><td className="py-0.5">{formData.branchAddress2}</td></tr>}
-                  <tr><td className="py-0.5">{formData.branchCity}, {formData.branchState} {formData.branchZip}</td></tr>
+                  <tr><td className="py-0.5">{cityStateZip(formData.branchCity, formData.branchState, formData.branchZip)}</td></tr>
                   <tr><td className="py-0.5">Phone: {formData.branchPhone}</td></tr>
                   {formData.branchFax && <tr><td className="py-0.5">Fax: {formData.branchFax}</td></tr>}
                   <tr><td className="py-0.5">Email: {formData.branchEmail}</td></tr>
@@ -156,7 +157,7 @@ export const NewCustomerPreview = forwardRef<HTMLDivElement, NewCustomerPreviewP
                 <>
                   <tr><td className="py-0.5">{formData.billingAddress}</td></tr>
                   {formData.billingAddress2 && <tr><td className="py-0.5">{formData.billingAddress2}</td></tr>}
-                  <tr><td className="py-0.5">{formData.billingCity}, {formData.billingState} {formData.billingZip}</td></tr>
+                  <tr><td className="py-0.5">{cityStateZip(formData.billingCity, formData.billingState, formData.billingZip)}</td></tr>
                   <tr><td className="py-0.5">Phone: {formData.billingPhone}</td></tr>
                   {formData.billingFax && <tr><td className="py-0.5">Fax: {formData.billingFax}</td></tr>}
                   <tr><td className="py-0.5">Email: {formData.billingEmail}</td></tr>

@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rateFromQuote, completeAgreement, agreementTotals } from '../../src/lib/serviceAgreement.ts';
-import { syncCommissionWithQuote } from '../../src/lib/commissionSync.ts';
+import { markCommissionEdits, syncCommissionLines, syncCommissionWithQuote } from '../../src/lib/commissionSync.ts';
 import { documentLineItems, mainUnits, NO_EQUIPMENT } from '../../src/lib/documentLineItems.ts';
 import { savedForUnit, installUnits, withCapturedDetails } from '../../src/lib/installation.ts';
 import { completeLease, emptyLease } from '../../src/lib/leasePrefill.ts';
 import { companyWithQuoteEdits } from '../../src/lib/companyAddress.ts';
 import { calendarDate } from '../../src/lib/calendarDate.ts';
-import { AutosaveQueue } from '../../src/lib/autosaveQueue.ts';
+import { AutosaveQueue, localDrafts } from '../../src/lib/autosaveQueue.ts';
 
 const quote = { includedBWCopies: 2150, includedColorCopies: 750, overageBWRate: 0.008, overageColorRate: 0.0605, serviceBaseRate: 62.56, baseRateManuallySet: true };
 const none = { includedBWCopies: 0, includedColorCopies: 0, overageBWRate: 0, overageColorRate: 0, serviceBaseRate: 0, baseRateManuallySet: false };
@@ -113,4 +113,37 @@ test('notices when the deal was saved from another window', () => {
   queue.schedule('loi', { a: 5 });
   assert.equal(queue.isBehind({ loi: { a: 2 } }), false);
   queue.dispose();
+});
+
+test('hand-edited rep costs on older commission sheets are kept', () => {
+  const sheet = { lineItems: [{ id: 'a', quantity: 1, description: '1 - DX 529iF', billed: 3000, repCost: 1948.8 }] } as any;
+  const quote = [{ id: 'a', quantity: 1, description: 'DX 529iF', price: 3000, cost: 2172 }];
+  const after = (sheetAt: string, quoteAt: string) => syncCommissionLines(markCommissionEdits(sheet, quote, sheetAt, quoteAt).lineItems, quote)[0].repCost;
+  assert.equal(after('2026-04-13T17:22:00Z', '2026-04-13T17:13:28Z'), 1948.8);
+  assert.equal(after('2026-05-18T20:50:29Z', '2026-05-18T20:50:46Z'), 1948.8);
+  assert.equal(after('2026-05-29T17:28:40Z', '2026-06-02T16:15:14Z'), 2172);
+  // Once marked, it is still the rep's after the quote cost moves.
+  const marked = markCommissionEdits(sheet, quote, '2026-04-13T17:22:00Z', '2026-04-13T17:13:28Z').lineItems;
+  assert.equal(syncCommissionLines(marked, [{ ...quote[0], cost: 2200 }])[0].repCost, 1948.8);
+});
+
+const tick = (ms = 30) => new Promise((done) => setTimeout(done, ms));
+test('a conflicting save waits for a choice and is never retried', async () => {
+  const sent: unknown[] = []; const status: string[] = []; let answer: boolean | 'conflict' = 'conflict';
+  const queue = new AutosaveQueue({ delay: 5, retryDelays: [5], onStatus: (_k, s) => status.push(s), save: async (_k, p) => { sent.push(p); return answer; } });
+  queue.schedule('sa', 1); await tick(); queue.schedule('sa', 2); await tick();
+  assert.deepEqual(sent, [1]); assert.equal(status.at(-1), 'conflict'); assert.equal(queue.hasUnsaved(), true);
+  assert.equal(await queue.saveNow('sa', 3), false); assert.deepEqual(sent, [1]);
+  answer = true; assert.equal(await queue.keepMine('sa'), true); assert.deepEqual(sent, [1, 3]); assert.equal(queue.hasUnsaved(), false);
+});
+test('taking the other version drops only that document', async () => {
+  const sent: string[] = []; const cleared: string[] = [];
+  const queue = new AutosaveQueue({ delay: 5, drafts: { write() {}, clear: (k) => cleared.push(k) }, save: async (k) => { sent.push(k); return k === 'sa' ? 'conflict' : true; } });
+  queue.schedule('sa', 1); await tick(); queue.schedule('loi', 1); queue.discard('sa'); await queue.flushAll();
+  assert.deepEqual(sent, ['sa', 'loi']); assert.ok(cleared.includes('sa')); assert.equal(queue.hasUnsaved(), false);
+});
+test('a draft remembers the version it was based on', () => {
+  const m = new Map<string, string>(); const st: any = { get length() { return m.size; }, key: (i: number) => [...m.keys()][i] ?? null, getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => m.set(k, v), removeItem: (k: string) => m.delete(k) };
+  const d = localDrafts('1|2', st, (k) => (k === 'sa' ? 'v1' : null)); d.write('sa', {a: 1}); d.write('loi', {a: 1});
+  assert.deepEqual(d.read().map((x) => x.base), ['v1', null]);
 });

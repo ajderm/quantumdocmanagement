@@ -2,7 +2,7 @@ import * as React from "react";
 import { Check, Loader2, CloudOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type AutosaveStatus = "idle" | "pending" | "saving" | "saved" | "error";
+export type AutosaveStatus = "idle" | "pending" | "saving" | "saved" | "error" | "conflict";
 
 /**
  * Save state of the open document, from hooks/useDocumentAutosave.
@@ -37,6 +37,11 @@ export function AutosaveChip({
     error: {
       icon: <CloudOff className="h-3 w-3" />,
       text: "Not saved, retrying",
+      cls: "text-destructive",
+    },
+    conflict: {
+      icon: <CloudOff className="h-3 w-3" />,
+      text: "Not saved: changed elsewhere",
       cls: "text-destructive",
     },
   };

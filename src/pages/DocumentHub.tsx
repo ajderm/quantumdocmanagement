@@ -54,8 +54,9 @@ import { QuotePreview } from "@/components/quote/QuotePreview";
 import { QuoteAdditionalCosts } from "@/components/quote/QuoteAdditionalCosts";
 import { computeCommissionTotals, buyoutFromQuoteConfig } from "@/components/commission/commissionCalc";
 import { cn } from "@/lib/utils";
+import { canonical } from "@/lib/autosaveQueue";
 import { companyWithQuoteEdits } from "@/lib/companyAddress";
-import { completeCommission, syncCommissionWithQuote } from "@/lib/commissionSync";
+import { completeCommission, syncCommissionWithQuote, markCommissionEdits } from "@/lib/commissionSync";
 import { documentLineItems } from "@/lib/documentLineItems";
 import { installUnits, withCapturedDetails } from "@/lib/installation";
 import { completeLease, emptyLease } from "@/lib/leasePrefill";
@@ -838,7 +839,7 @@ function DocumentHubContent() {
       if (error || !data?.data || !autosave.isBehind(configurationsByKey(data.data))) return;
       toast.warning("This deal was changed in another window", {
         id: "deal-changed-elsewhere",
-        description: "Reload before you edit, so those changes are not overwritten.",
+        description: "Reload to work on the latest version.",
         duration: Infinity,
         action: { label: "Reload", onClick: () => window.location.reload() },
       });
@@ -860,10 +861,12 @@ function DocumentHubContent() {
     const field = CONFIG_FIELDS;
     // What the server holds, so that opening a document does not save it again.
     Object.entries(configurationsByKey(configs)).forEach(([key, config]) => autosave.baseline(key, config));
+    autosave.setVersions(updatedAt);
     // Work that never reached the server last time, for example because the
     // window was closed while offline.
     const recovered: Array<[string, unknown]> = [];
-    autosave.readDrafts().forEach(({ key, configuration, updatedAt: draftedAt }) => {
+    const stored = configurationsByKey(configs);
+    autosave.readDrafts().forEach(({ key, configuration, updatedAt: draftedAt, base }) => {
       const [type, ...rest] = key.split(":");
       const part = rest.join(":");
       const name = field[type];
@@ -873,6 +876,12 @@ function DocumentHubContent() {
         autosave.dropDraft(key);
         return;
       }
+      if (stored[key] && canonical(stored[key]) === canonical(configuration)) {
+        // It did arrive; only the confirmation was lost.
+        autosave.dropDraft(key);
+        return;
+      }
+      if (base !== undefined && updatedAt && (base ?? null) !== (savedAt ?? null)) autosave.setDraftBase(key, base);
       if (part) configs[name][part] = configuration;
       else configs[name] = configuration;
       recovered.push([key, configuration]);
@@ -909,7 +918,10 @@ function DocumentHubContent() {
     if (configs.newCustomer) setNewCustomerFormData(configs.newCustomer);
     if (configs.relocation) setRelocationFormData(configs.relocation);
     if (configs.removal) setRemovalFormData(configs.removal);
-    if (configs.commission) setCommissionFormData({ ...getDefaultCommissionFormData(), ...configs.commission });
+    if (configs.commission) {
+      const sheet = markCommissionEdits(configs.commission, configs.quote?.lineItems, updatedAt?.commission, updatedAt?.quote);
+      setCommissionFormData({ ...getDefaultCommissionFormData(), ...sheet });
+    }
     setCustomDocFormData(configs.customDocuments);
 
     recovered.forEach(([key, configuration]) => autosave.schedule(key, configuration));
@@ -1060,6 +1072,7 @@ function DocumentHubContent() {
     const ok = await autosave.saveNow(key, payload);
     setBusy(false);
     if (ok) toast.success(savedMessage);
+    else if (autosave.hasConflict(key)) askWhichVersion(key);
     else toast.error("Could not save. Your changes are kept and will be retried.");
     return ok;
   };
@@ -1067,6 +1080,26 @@ function DocumentHubContent() {
   // Shown in the header on every tab: a failed save must not go unnoticed
   // because the rep has moved on to another document.
   const saveFailed = Object.values(autosave.status).includes("error");
+  const conflicts = Object.keys(autosave.status).filter((k) => autosave.status[k] === "conflict").join("|");
+  const askWhichVersion = (key: string) => {
+    toast.warning(`${docLabel(key.split(":")[0])}: someone else changed this while you had it open`, {
+      id: `conflict-${key}`,
+      description: "Your latest changes are not saved yet. Which version should be kept?",
+      duration: Infinity,
+      action: {
+        label: "Load theirs",
+        onClick: async () => {
+          await autosave.takeOther(key);
+          window.location.reload();
+        },
+      },
+      cancel: { label: "Keep mine", onClick: () => void autosave.keepMine(key) },
+    });
+  };
+  useEffect(() => {
+    if (conflicts) conflicts.split("|").forEach(askWhichVersion);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conflicts]);
   const saveBusy = Object.values(autosave.status).some((v) => v === "saving" || v === "pending");
 
   /** Save state shown on a document's summary card. */
@@ -1886,6 +1919,8 @@ function DocumentHubContent() {
         // app badge (which reads currentQuoteNumber).
         const canonicalNumber = data.quoteNumber || data.configuration.quoteNumber;
         const restoredConfig = { ...data.configuration, quoteNumber: canonicalNumber };
+        // The server has already put this version in place.
+        autosave.baseline("quote", data.configuration);
         replaceQuote(restoredConfig);
         setCurrentQuoteNumber(canonicalNumber);
         setCurrentVersionId(versionId);
@@ -2913,8 +2948,8 @@ function DocumentHubContent() {
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-1 text-[11px] text-white/80">
-              <span className={cn("h-1.5 w-1.5 rounded-full", saveFailed ? "bg-amber-400" : "bg-qbs-green-500")} />
-              {loading ? "Syncing…" : saveFailed ? "Not saved, retrying" : saveBusy ? "Saving…" : "Synced"}
+              <span className={cn("h-1.5 w-1.5 rounded-full", saveFailed || conflicts ? "bg-amber-400" : "bg-qbs-green-500")} />
+              {loading ? "Syncing…" : conflicts ? "Not saved: changed elsewhere" : saveFailed ? "Not saved, retrying" : saveBusy ? "Saving…" : "Synced"}
             </span>
             {/*
               Show Settings for admins, OR when no user roles have been
@@ -3910,8 +3945,7 @@ function DocumentHubContent() {
                       }
                       onChange={handleNewCustomerFormChange}
                       company={company}
-                      dealOwner={dealOwner}
-                      labeledContacts={labeledContacts || undefined}
+                      labeledContacts={documentContacts}
                       savedConfig={null}
                       onClearAll={handleNewCustomerClearAll}
                     />

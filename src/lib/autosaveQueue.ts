@@ -9,9 +9,14 @@
  *  - the latest version is what gets saved, and saves of one document never
  *    overlap or arrive out of order;
  *  - a failed save is kept and retried instead of forgotten;
- *  - unsaved work is copied to a local draft until the server confirms it.
+ *  - unsaved work is copied to a local draft until the server confirms it;
+ *  - a document someone else changed meanwhile is never written over: it waits
+ *    until the rep has chosen which version to keep.
  */
-export type SaveStatus = "idle" | "pending" | "saving" | "saved" | "error";
+export type SaveStatus = "idle" | "pending" | "saving" | "saved" | "error" | "conflict";
+
+/** "conflict": the server holds changes this window has not seen. */
+export type SaveResult = boolean | "conflict";
 
 export interface DraftStore {
   write(key: string, payload: unknown): void;
@@ -21,7 +26,7 @@ export interface DraftStore {
 export interface AutosaveOptions {
   delay: number;
   /** Resolves true when the server accepted the payload. */
-  save: (key: string, payload: unknown) => Promise<boolean>;
+  save: (key: string, payload: unknown) => Promise<SaveResult>;
   onStatus?: (key: string, status: SaveStatus) => void;
   onSaved?: (key: string, payload: unknown) => void;
   drafts?: DraftStore;
@@ -36,10 +41,11 @@ interface Slot {
   running?: Promise<boolean>;
   attempts: number;
   dirty: boolean;
+  conflict?: boolean;
 }
 
 /** The database returns object keys in its own order. */
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_k, v) =>
     v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v,
   );
@@ -72,6 +78,7 @@ export class AutosaveQueue {
     slot.dirty = true;
     slot.attempts = 0;
     this.opts.drafts?.write(key, payload);
+    if (slot.conflict) return;
     if (!slot.running) this.status(key, "pending");
     this.arm(key, slot, this.opts.delay);
   }
@@ -83,6 +90,10 @@ export class AutosaveQueue {
     this.disarm(slot);
     if (slot.running) await slot.running;
     if (!slot.dirty) return true;
+    if (slot.conflict) {
+      this.status(key, "conflict");
+      return false;
+    }
     return this.run(key, slot);
   }
 
@@ -99,6 +110,36 @@ export class AutosaveQueue {
     slot.dirty = true;
     slot.attempts = 0;
     return this.flush(key);
+  }
+
+  /** What the server held when this window last loaded or saved the document. */
+  savedCopy(key: string): string | undefined {
+    const json = this.slots.get(key)?.savedJson;
+    return json === undefined ? undefined : canonical(JSON.parse(json));
+  }
+
+  hasConflict(key: string): boolean {
+    return !!this.slots.get(key)?.conflict;
+  }
+
+  /** The stored copy is not one this window has shown. */
+  forget(key: string): void {
+    this.slot(key).savedJson = undefined;
+  }
+
+  /** The rep chose this window's version. */
+  keepMine(key: string): Promise<boolean> {
+    this.slot(key).conflict = false;
+    return this.flush(key);
+  }
+
+  /** The rep chose the other version. */
+  discard(key: string): void {
+    const slot = this.slot(key);
+    this.disarm(slot);
+    slot.conflict = false;
+    slot.dirty = false;
+    this.opts.drafts?.clear(key);
   }
 
   hasUnsaved(): boolean {
@@ -150,13 +191,19 @@ export class AutosaveQueue {
     const { payload, json } = slot;
     this.status(key, "saving");
     const attempt = (async () => {
-      let ok = false;
+      let ok: SaveResult = false;
       try {
         ok = await this.opts.save(key, payload);
       } catch (err) {
         console.error(`Autosave failed for ${key}:`, err);
       }
       slot.running = undefined;
+      if (ok === "conflict") {
+        this.disarm(slot);
+        slot.conflict = true;
+        this.status(key, "conflict");
+        return false;
+      }
       if (ok) {
         slot.savedJson = json;
         slot.attempts = 0;
@@ -187,14 +234,18 @@ export class AutosaveQueue {
 const DRAFT_PREFIX = "qdm_draft_v2";
 const DRAFT_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
-export interface Draft { key: string; configuration: unknown; updatedAt: string }
+export interface Draft {
+  key: string; configuration: unknown; updatedAt: string;
+  /** Version of the stored document the draft was based on; null if there was none. */
+  base?: string | null;
+}
 
-export function localDrafts(scope: string, storage: Storage): DraftStore & { read(): Draft[] } {
+export function localDrafts(scope: string, storage: Storage, baseOf?: (key: string) => string | null | undefined): DraftStore & { read(): Draft[] } {
   const prefix = `${DRAFT_PREFIX}|${scope}|`;
   return {
     write(key, payload) {
       try {
-        storage.setItem(prefix + key, JSON.stringify({ configuration: payload, updatedAt: new Date().toISOString() }));
+        storage.setItem(prefix + key, JSON.stringify({ configuration: payload, updatedAt: new Date().toISOString(), base: baseOf?.(key) }));
       } catch { /* storage full or blocked: autosave still runs */ }
     },
     clear(key) {

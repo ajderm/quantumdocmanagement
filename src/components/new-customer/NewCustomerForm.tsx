@@ -1,3 +1,4 @@
+import { carryFields, type SourceSnapshot } from "@/lib/carryOver";
 import { useState, useEffect, useRef } from "react";
 import { SectionCard, FieldGrid, Field, DealTermsOverride } from "@/components/shared";
 import { Switch } from "@/components/ui/switch";
@@ -41,6 +42,8 @@ export interface BusinessReference {
 }
 
 export interface NewCustomerFormData {
+  /** Source values each field was last filled from (see lib/carryOver). */
+  sources?: SourceSnapshot;
   overrideTerms?: boolean;
   overrideTermsText?: string;
   // Customer Information
@@ -159,7 +162,6 @@ interface NewCustomerFormProps {
     apState?: string;
     apZip?: string;
   } | null;
-  dealOwner: { firstName?: string; lastName?: string; email?: string; phone?: string } | null;
   labeledContacts?: LabeledContacts;
   savedConfig: NewCustomerFormData | null;
   onClearAll: () => void;
@@ -179,74 +181,53 @@ export function NewCustomerForm({
   formData,
   onChange,
   company,
-  dealOwner,
   labeledContacts,
   savedConfig,
   onClearAll,
 }: NewCustomerFormProps) {
-  const hasInitializedRef = useRef(false);
-
-  // Initialize form from saved config and HubSpot data
+  // Fill the application from the company and its contacts whenever those
+  // change. Fields already edited, or emptied, are left alone. The principal is
+  // an owner of the customer's business; HubSpot does not say who that is, so
+  // it is never guessed.
+  const formRef = useRef(formData);
+  formRef.current = formData;
   useEffect(() => {
-    if (hasInitializedRef.current) return;
-
-    const fillIfEmpty = (current: string, next: string) => (current?.trim() ? current : next);
-
-    const base = savedConfig ? { ...formData, ...savedConfig } : { ...formData };
-
-    // Build default values from HubSpot
-    const principalName = dealOwner ? `${dealOwner.firstName || ""} ${dealOwner.lastName || ""}`.trim() : "";
-    const shippingContactName = labeledContacts?.shippingContact
-      ? `${labeledContacts.shippingContact.firstName || ""} ${labeledContacts.shippingContact.lastName || ""}`.trim()
-      : "";
-    const apContactName = labeledContacts?.apContact
-      ? `${labeledContacts.apContact.firstName || ""} ${labeledContacts.apContact.lastName || ""}`.trim()
-      : "";
-
-    onChange({
-      ...base,
-      companyName: fillIfEmpty(base.companyName, company?.name || ""),
-      hqAddress: fillIfEmpty(base.hqAddress, company?.address || ""),
-      hqAddress2: fillIfEmpty(base.hqAddress2, company?.address2 || ""),
-      hqCity: fillIfEmpty(base.hqCity, company?.city || ""),
-      hqState: fillIfEmpty(base.hqState, company?.state || ""),
-      hqZip: fillIfEmpty(base.hqZip, company?.zip || ""),
-      hqPhone: fillIfEmpty(base.hqPhone, company?.phone || ""),
-
-      branchAddress: fillIfEmpty(base.branchAddress, company?.deliveryAddress || ""),
-      branchCity: fillIfEmpty(base.branchCity, company?.deliveryCity || ""),
-      branchState: fillIfEmpty(base.branchState, company?.deliveryState || ""),
-      branchZip: fillIfEmpty(base.branchZip, company?.deliveryZip || ""),
-
-      billingAddress: fillIfEmpty(base.billingAddress, company?.apAddress || ""),
-      billingCity: fillIfEmpty(base.billingCity, company?.apCity || ""),
-      billingState: fillIfEmpty(base.billingState, company?.apState || ""),
-      billingZip: fillIfEmpty(base.billingZip, company?.apZip || ""),
-
-      principalName: fillIfEmpty(base.principalName, principalName),
-      principalEmail: fillIfEmpty(base.principalEmail, dealOwner?.email || ""),
-      principalPhone: fillIfEmpty(base.principalPhone, dealOwner?.phone || ""),
-
-      equipmentContactName: fillIfEmpty(base.equipmentContactName, shippingContactName),
-      equipmentContactEmail: fillIfEmpty(base.equipmentContactEmail, labeledContacts?.shippingContact?.email || ""),
-      equipmentContactPhone: fillIfEmpty(base.equipmentContactPhone, labeledContacts?.shippingContact?.phone || ""),
-
-      apContactName: fillIfEmpty(base.apContactName, apContactName),
-      apContactEmail: fillIfEmpty(base.apContactEmail, labeledContacts?.apContact?.email || ""),
-      apContactPhone: fillIfEmpty(base.apContactPhone, labeledContacts?.apContact?.phone || ""),
-
-      bankReferences:
-        base.bankReferences?.length > 0
-          ? base.bankReferences
-          : [{ id: "bank-1", bankName: "", address: "", cityStZip: "", contact: "", phone: "", accountNumber: "" }],
-      businessReferences:
-        base.businessReferences?.length > 0
-          ? base.businessReferences
-          : [{ id: "biz-1", company: "", contact: "", title: "", phone: "", email: "" }],
+    const current: NewCustomerFormData = savedConfig ? { ...formRef.current, ...savedConfig } : formRef.current;
+    const name = (c?: { firstName?: string; lastName?: string } | null) => `${c?.firstName || ""} ${c?.lastName || ""}`.trim();
+    const shipping = labeledContacts?.shippingContact;
+    const ap = labeledContacts?.apContact;
+    let next = carryFields(current, {
+      companyName: company?.name,
+      hqAddress: company?.address,
+      hqAddress2: company?.address2,
+      hqCity: company?.city,
+      hqState: company?.state,
+      hqZip: company?.zip,
+      hqPhone: company?.phone,
+      branchAddress: company?.deliveryAddress,
+      branchCity: company?.deliveryCity,
+      branchState: company?.deliveryState,
+      branchZip: company?.deliveryZip,
+      billingAddress: company?.apAddress,
+      billingCity: company?.apCity,
+      billingState: company?.apState,
+      billingZip: company?.apZip,
+      equipmentContactName: name(shipping),
+      equipmentContactEmail: shipping?.email,
+      equipmentContactPhone: shipping?.phone,
+      apContactName: name(ap),
+      apContactEmail: ap?.email,
+      apContactPhone: ap?.phone,
     });
-
-    hasInitializedRef.current = true;
-  }, [savedConfig, company, dealOwner, labeledContacts]);
+    if (!next.bankReferences?.length) {
+      next = { ...next, bankReferences: [{ id: "bank-1", bankName: "", address: "", cityStZip: "", contact: "", phone: "", accountNumber: "" }] };
+    }
+    if (!next.businessReferences?.length) {
+      next = { ...next, businessReferences: [{ id: "biz-1", company: "", contact: "", title: "", phone: "", email: "" }] };
+    }
+    if (next !== formRef.current) onChange(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedConfig, company, labeledContacts]);
 
   const updateField = <K extends keyof NewCustomerFormData>(field: K, value: NewCustomerFormData[K]) => {
     onChange({ ...formData, [field]: value });
